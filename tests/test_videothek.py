@@ -1,7 +1,7 @@
 import threading
 import types
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, parse_qsl, urlsplit
 
 import pytest
 
@@ -100,6 +100,9 @@ def kodi(plugin, monkeypatch):
         def setProperty(self, key, value):
             self.properties[key] = value
 
+        def getProperty(self, key):
+            return self.properties.get(key, '')
+
         def setTitle(self, title):
             self.title = title
 
@@ -151,7 +154,16 @@ def kodi(plugin, monkeypatch):
 
 def test_main_menu_and_videothek_keep_uuid_links_and_more_pages(plugin, kodi, monkeypatch):
     plugin.router('')
-    assert any('action=videothek' in url for url, _, _ in kodi.items)
+    assert [item.label for _, item, _ in kodi.items] == ['30312', '30313', '30314', '30315', '30316', '30200']
+    lets_plays, archive, *_ = [url for url, _, _ in kodi.items]
+    kodi.items.clear()
+    plugin.router(urlsplit(archive).query)
+    assert [parse_qs(urlsplit(url).query)['category'][0] for url, _, _ in kodi.items] == plugin._CATEGORIES[:5]
+    kodi.items.clear()
+    plugin.router(urlsplit(lets_plays).query)
+    assert {'videothek_videos', 'videothek_search', 'videothek_tags', 'videothek_series', 'videothek_games'} == {
+        parse_qs(urlsplit(url).query)['action'][0] for url, _, _ in kodi.items
+    }
     kodi.items.clear()
     monkeypatch.setattr(api, 'post_json', lambda path, payload: page([video(A), video(B)], 1, 2))
     plugin.router('action=videothek_videos&tag=22&query=demo&order=views')
@@ -163,6 +175,80 @@ def test_main_menu_and_videothek_keep_uuid_links_and_more_pages(plugin, kodi, mo
     assert kodi.ended[-1]['cacheToDisc'] is False
 
 
+def playlist(playlist_id, *, seasonal=False, official=False, access=0):
+    return {'id': playlist_id, 'title': 'Playlist', 'access_type': access, 'is_watch_later': False,
+            'is_season_mode': seasonal, 'is_official': official}
+
+
+def entry(entry_id, video_row, position):
+    return {'id': entry_id, 'playlist_id': SERIES_B, 'position': position, 'video': video_row}
+
+
+def test_flat_public_playlist_opens_videos_with_entry_context_and_legacy_link(plugin, kodi, monkeypatch):
+    stream = video(B, kind='stream')
+    stream['meta']['episode'] = '1135'
+    responses = {
+        '/playlists?page=1': page([playlist(SERIES, access=1), playlist(SERIES_B)], 1, 1),
+        f'/playlists/{SERIES_B}': {'data': playlist(SERIES_B)},
+        f'/playlists/{SERIES_B}/videos?order=position&dir=asc&page=1': page([
+            entry(SEASON, video(A), 1), entry(SEASON_B, stream, 2),
+        ], 1, 2),
+    }
+    monkeypatch.setattr(api, 'get_json', responses.__getitem__)
+    plugin.router('action=videothek_playlists')
+    assert [item.label for _, item, _ in kodi.items] == ['Playlist']
+    target = kodi.items.pop()[0]
+    for query in (urlsplit(target).query, f'action=videothek_seasons&series={SERIES_B}'):
+        kodi.items.clear()
+        plugin.router(query)
+        assert [item.label for _, item, _ in kodi.items[:2]] == [A, B]
+        first, second, more = [dict(parse_qsl(urlsplit(url).query)) for url, _, _ in kodi.items]
+        assert first == {'action': 'videothek_play', 'id': A, 'playlist': SERIES_B, 'entry': SEASON}
+        assert second == {'action': 'play', 'video': '1135', 'id': B, 'playlist': SERIES_B, 'entry': SEASON_B}
+        assert more == {'action': 'videothek_playlist_videos', 'playlist': SERIES_B, 'page': '2'}
+        assert [label for label, _ in kodi.items[0][1].context[1:]] == ['30319']
+
+
+def test_season_listing_links_keep_explicit_context_not_canonical_series(plugin, kodi, monkeypatch):
+    monkeypatch.setattr(api, 'get_json', lambda path: page([video(A)], 1, 1))
+    plugin.router(f'action=videothek_videos&series={SERIES_B}&season={SEASON_B}')
+    url, item, _ = kodi.items[0]
+    assert dict(parse_qsl(urlsplit(url).query)) == {
+        'action': 'videothek_play', 'id': A, 'series': SERIES_B, 'season': SEASON_B,
+    }
+    assert item.context[1:] == [
+        ('30317', f'Container.Update(plugin://plugin.video.gronkhtv/?action=videothek_videos&series={SERIES_B}&season={SEASON_B})'),
+        ('30318', f'Container.Update(plugin://plugin.video.gronkhtv/?action=videothek_seasons&series={SERIES_B})'),
+    ]
+
+
+@pytest.mark.parametrize('metadata_id', [B, A])
+def test_flat_stream_uses_verified_nested_uuid_for_existing_archive_resume(plugin, kodi, monkeypatch, metadata_id):
+    path = f'{api.API_BASE}/videos/{B}/playlist'
+    monkeypatch.setattr(plugin, 'get_playlist_url', lambda episode: path)
+    monkeypatch.setattr(plugin, 'get_video_info', lambda episode: dict(id=metadata_id, source_length=300))
+    playback = []
+    monkeypatch.setattr(plugin, '_configure_authenticated_playback', lambda item, url: playback.append(url))
+    monkeypatch.setattr(plugin, '_account_progress_sync', object)
+    returned_resume = []
+
+    def server_resume(sync, video_id, local_offset, *, duration):
+        returned_resume.append((video_id, duration))
+        return 42
+
+    monkeypatch.setattr(plugin, '_account_resume_offset', server_resume)
+    progress_ids = []
+    monkeypatch.setattr(plugin, 'monitor_playback', lambda ep, *args, **kw: progress_ids.append((ep, kw['video_id'])))
+    plugin.router(f'action=play&video=1135&id={B}&playlist={SERIES_B}&entry={SEASON_B}')
+    [(ok, item)] = kodi.playback
+    assert ok == (metadata_id == B)
+    if ok:
+        assert item.path == path and item.resume == (42, 300)
+        assert playback == [path] and returned_resume == [(B, 300)] and progress_ids == [(1135, B)]
+    else:
+        assert not playback and not returned_resume and not progress_ids
+
+
 def test_game_picker_opens_its_series_even_without_category_videos(plugin, kodi, monkeypatch):
     def get(path):
         return {
@@ -170,6 +256,7 @@ def test_game_picker_opens_its_series_even_without_category_videos(plugin, kodi,
                 {'id': SERIES, 'title': 'Series', 'category': {'title': 'Game', 'meta': {'slug': '0-game'}}},
                 {'id': B, 'title': 'Other', 'category': {'title': 'Else', 'meta': {'slug': 'else'}}},
             ], 1, 1),
+            f'/playlists/{SERIES}': {'data': playlist(SERIES, seasonal=True, official=True)},
             f'/playlists/{SERIES}/seasons': {'data': [{'id': SEASON, 'title': 'Season'}]},
             f'/playlists/{SERIES}/seasons/{SEASON}/videos?page=1': page([video(A)], 1, 1),
         }[path]
@@ -406,6 +493,89 @@ def test_videothek_passes_selected_preview_to_playback_osd(plugin, kodi, provide
     [(success, item)] = kodi.playback
     assert success
     assert item.art == ({'thumb': preview, 'landscape': preview} if has_preview else {})
+
+
+@pytest.mark.parametrize('outcome', ['natural', 'decline', 'stop', 'error', 'abort', 'early-end', 'foreign',
+                                    'replace-after-start', 'replace-in-dialog', 'account-in-dialog', 'no-successor'])
+def test_uuid_playback_only_offers_successor_after_own_natural_end(plugin, kodi, provider, tmp_path, monkeypatch, outcome):
+    cookie = provider.connect(tmp_path)
+    provider.settings['sync_watch_progress'] = 'false'
+    instances, calls, prompts = [], [], []
+    current = None
+    aborted = False
+    events = iter(['early-end' if outcome == 'early-end' else 'start', outcome])
+
+    class Player:
+        def __init__(self):
+            instances.append(self)
+
+        def getPlayingItem(self):
+            return current
+
+        def isPlaying(self):
+            return current is not None
+
+        isPlayingVideo = isPlaying
+
+    def send(name):
+        for player in instances:
+            getattr(player, name, lambda: None)()
+
+    def wait(_timeout):
+        nonlocal current, aborted
+        event = next(events, None)
+        if event == 'early-end':
+            send('onPlayBackEnded')
+        elif event == 'start':
+            current = kodi.playback[-1][1]
+            if outcome == 'foreign':
+                current = plugin.xbmcgui.ListItem(path=current.path)  # Same URL is not the same start.
+            send('onPlayBackStarted')
+            send('onAVStarted')
+        elif event:
+            current = None
+            if event == 'abort':
+                aborted = True
+            elif event == 'replace-after-start':
+                send('onPlayBackStarted')
+                send('onPlayBackEnded')
+            else:
+                send({'stop': 'onPlayBackStopped', 'error': 'onPlayBackError'}.get(event, 'onPlayBackEnded'))
+                send('onPlayBackEnded')  # Duplicate/stale callback must have no effect.
+        return aborted
+
+    monkeypatch.setattr(plugin.xbmc, 'Player', Player)
+    monkeypatch.setattr(plugin.xbmc, 'Monitor', lambda: types.SimpleNamespace(
+        waitForAbort=wait, abortRequested=lambda: aborted,
+    ))
+    monkeypatch.setattr(plugin.xbmc, 'executebuiltin', calls.append)
+    monkeypatch.setattr(plugin._addon, 'getLocalizedString', lambda key: 'Next episode: {title}' if key == 30320 else str(key))
+    outgoing = {'action': 'videothek_play', 'id': B, 'playlist': SERIES_B, 'entry': SEASON_B}
+    successor_calls = []
+
+    def successor(video_id, context, detail, **kwargs):
+        successor_calls.append((video_id, context))
+        if outcome != 'no-successor':
+            return 'The actual title', outgoing
+
+    monkeypatch.setattr(plugin, 'catalog_successor', successor, raising=False)
+
+    def yesno(heading, message):
+        prompts.append((heading, message))
+        if outcome == 'replace-in-dialog':
+            send('onPlayBackStarted')
+        if outcome == 'account-in-dialog':
+            cookie.write_text('other-account')
+        return outcome != 'decline'
+
+    monkeypatch.setattr(plugin.xbmcgui, 'Dialog', lambda: types.SimpleNamespace(yesno=yesno))
+    plugin.router(f'action=videothek_play&id={A}&playlist={SERIES_B}&entry={SEASON}')
+    assert kodi.playback[-1][0]
+    may_offer = outcome in ('natural', 'decline', 'replace-in-dialog', 'account-in-dialog', 'no-successor')
+    assert successor_calls == ([(A, {'playlist': SERIES_B, 'entry': SEASON})] if may_offer else [])
+    assert prompts == ([('Gronkh.tv', 'Next episode: The actual title')] if may_offer and outcome != 'no-successor' else [])
+    assert calls == ([f'PlayMedia(plugin://plugin.video.gronkhtv/?action=videothek_play&id={B}&playlist={SERIES_B}&entry={SEASON_B},noresume)']
+                     if outcome == 'natural' else [])
 
 
 def playback_samples(plugin, kodi, monkeypatch, before, after, *, native_pause=False):

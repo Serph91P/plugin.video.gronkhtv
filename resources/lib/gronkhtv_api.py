@@ -237,15 +237,19 @@ def _optional_uuid(value):
         return None
 
 
-def _catalog_video(row):
+def _catalog_video(row, *, streams=False):
     meta = _mapping(row.get("meta"))
     video_id = _optional_uuid(row.get("id"))
-    if not video_id or meta.get("type") != "letsplay":
+    kind = meta.get("type")
+    if not video_id or (kind != "letsplay" and not (streams and kind == "stream")):
         return None
     video = normalize_video(row)
+    if kind == "stream" and video["episode"] is None:
+        return None
     video["id"] = video_id
     season = _mapping(meta.get("season"))
     video["series_id"] = _optional_uuid(_mapping(season.get("meta")).get("playlist_id"))
+    video["season_id"] = _optional_uuid(season.get("id"))
     video["series_title"] = _text(season.get("title"))
     video["description"] = _text(row.get("description"))
     return video
@@ -302,6 +306,48 @@ def catalog_series(page):
     return list(series.values()), _next_page(response, page)
 
 
+def _public_playlist(row):
+    return (type(row.get("access_type")) is int and row["access_type"] == 0
+            and row.get("is_watch_later") is False and type(row.get("is_season_mode")) is bool)
+
+
+def catalog_playlists(page):
+    page = _positive_int(page, "page")
+    response = get_json(f"/playlists?page={page}")
+    playlists = {}
+    for row in _rows(unwrap_data(response)):
+        if _public_playlist(row) and _text(row.get("title")) and (playlist := _optional_uuid(row.get("id"))):
+            playlists.setdefault(playlist, (row["title"], row["is_season_mode"]))
+    return playlists, _next_page(response, page)
+
+
+def catalog_playlist(playlist):
+    playlist = _uuid(playlist)
+    row = _mapping(unwrap_data(get_json(f"/playlists/{playlist}")))
+    if _optional_uuid(row.get("id")) != playlist or not _public_playlist(row):
+        raise ValueError("GronkhTV did not return the requested public playlist")
+    return row
+
+
+def _flat_playlist_path(playlist, page):
+    return f"/playlists/{_uuid(playlist)}/videos?order=position&dir=asc&page={page}"
+
+
+def _flat_playlist_video(row, playlist):
+    entry = _optional_uuid(row.get("id"))
+    video = _catalog_video(_mapping(row.get("video")), streams=True)
+    if entry and video and _optional_uuid(row.get("playlist_id")) == playlist:
+        return dict(video, entry=entry)
+    return None
+
+
+def catalog_playlist_videos(playlist, page=1):
+    playlist, page = _uuid(playlist), _positive_int(page, "page")
+    response = get_json(_flat_playlist_path(playlist, page))
+    return [video for row in _rows(unwrap_data(response))
+            if (video := _flat_playlist_video(row, playlist))], _next_page(response, page)
+
+
 def catalog_seasons(series):
     return [{"id": season, "title": _text(row.get("title"))}
             for row in _rows(unwrap_data(get_json(f"/playlists/{_uuid(series)}/seasons")))
@@ -321,6 +367,104 @@ def catalog_video_by_id(video_id, session=None):
     if not video or video["id"] != video_id:
         raise ValueError("GronkhTV returned a different video")
     return video
+
+
+def canonical_season(video_id, detail):
+    if not detail or detail.get("id") != video_id or not detail.get("series_id") or not detail.get("season_id"):
+        return None
+    series, season = detail["series_id"], detail["season_id"]
+    playlist = catalog_playlist(series)
+    if playlist.get("is_official") is not True or not playlist["is_season_mode"]:
+        return None
+    rows = get_json(f"/playlists/{_uuid(series)}/seasons")
+    matches = [row for row in _rows(unwrap_data(rows)) if _optional_uuid(row.get("id")) == season]
+    if len(matches) == 1:
+        meta = _mapping(matches[0].get("meta"))
+        if _optional_uuid(meta.get("playlist_id")) == series and meta.get("is_public") is True:
+            return {"series": series, "season": season}
+    return None
+
+
+def _ordered_page(response, page, last_layout):
+    rows = _mapping(response).get("data")
+    meta = _mapping(_mapping(response).get("meta"))
+    current, last, size, total = (meta.get(key) for key in ("current_page", "last_page", "per_page", "total"))
+    if (any(type(value) is not int for value in (current, last, size, total))
+            or size < 1 or total < 0 or current != page or page > last
+            or last != max(1, (total + size - 1) // size)
+            or (last_layout is not None and last_layout != (size, total))):
+        raise ValueError("Invalid playlist pagination")
+    start = (page - 1) * size
+    count = min(size, total - start)
+    if (not isinstance(rows, list) or len(rows) != count
+            or meta.get("from") != (start + 1 if count else None)
+            or meta.get("to") != (start + count if count else None)):
+        raise ValueError("Incomplete playlist page")
+    return rows, last, (size, total)
+
+
+def catalog_successor(video_id, context, detail=None, *, valid=lambda: True):
+    """Use a complete, unambiguous API sequence, never metadata's legacy 'next'."""
+    try:
+        video_id = _uuid(video_id)
+        if not context:
+            context = canonical_season(video_id, detail)
+        if not context:
+            return None
+        if set(context) == {"playlist", "entry"}:
+            playlist = _uuid(context["playlist"])
+            target = _uuid(context["entry"])
+            if catalog_playlist(playlist)["is_season_mode"]:
+                return None
+            path = _flat_playlist_path(playlist, "{page}")
+            scope = {"playlist": playlist}
+        elif set(context) == {"series", "season"}:
+            playlist = None
+            series, season = _uuid(context["series"]), _uuid(context["season"])
+            path = f"/playlists/{series}/seasons/{season}/videos?page={{page}}"
+            target, scope = video_id, {"series": series, "season": season}
+        else:
+            return None
+
+        page = 1
+        layout = previous = successor = None
+        seen = set()
+        found = False
+        last = 1
+        while page <= last and valid():
+            rows, last, layout = _ordered_page(get_json(path.format(page=page)), page, layout)
+            for row in rows:
+                row = _mapping(row)
+                if playlist:
+                    video = _flat_playlist_video(row, playlist)
+                    position = row.get("position")
+                else:
+                    video = _catalog_video(row)
+                    position = _mapping(row.get("meta")).get("position")
+                if not video or type(position) is not int or (previous is not None and position <= previous):
+                    return None
+                identity = video["entry"] if playlist else video["id"]
+                if identity in seen:
+                    return None
+                seen.add(identity)
+                previous = position
+                if found and successor is None:
+                    successor = video
+                if identity == target:
+                    if video["id"] != video_id:
+                        return None
+                    found = True
+            page += 1
+        if page <= last or not successor or not successor["title"].strip() or not valid():
+            return None
+        if playlist:
+            scope["entry"] = successor["entry"]
+        route = dict(scope, action="videothek_play", id=successor["id"])
+        if successor["episode"] is not None:
+            route.update(action="play", video=successor["episode"])
+        return successor["title"], route
+    except (RuntimeError, ValueError):
+        return None
 
 
 def catalog_playlist_path(video_id):

@@ -25,15 +25,20 @@ from context_menu import (
     chapter_label,
     details_label,
     favorite_label,
+    playlist_jumps,
     restart_label,
     resume_label,
 )
 from gronkhtv_api import (
     API_BASE,
     _optional_uuid,
+    catalog_playlist,
     catalog_playlist_path,
+    catalog_playlist_videos,
+    catalog_playlists,
     catalog_seasons,
     catalog_series,
+    catalog_successor,
     catalog_tags,
     catalog_video_by_id,
     catalog_videos,
@@ -49,6 +54,7 @@ from gronkhtv_api import (
 from gronkhtv_api import non_negative_seconds as _non_negative_finite
 from live import twitch_plugin_entries, twitch_plugin_url
 from playback import configure_authenticated_hls
+from playback.natural_end import watch_end
 from resume_store import is_completed, read_record, remove_record, write_record
 from watched_store import read_marker, remove_marker, write_marker
 
@@ -113,6 +119,7 @@ _sync_account_indicator_from_storage()
 chapter_cache = {}
 video_info_cache = {}
 _PLAYBACK_GENERATION = 0
+_PLAYLIST_CONTEXT_KEYS = ("playlist", "entry", "series", "season")
 _LEGACY_LOOKUP_SEMAPHORE = threading.BoundedSemaphore(value=1)
 
 
@@ -568,41 +575,24 @@ def get_videos(category, offset=0, search_str="", game_id=None):
 
 
 def list_categories():
-    xbmcplugin.setPluginCategory(_HANDLE, "Streams und Let's Plays (mit Herz)")
-    xbmcplugin.setContent(_HANDLE, "videos")
-    categories = get_categories()
-
-    # Icons für Kategorien
-    category_icons = {
-        0: "DefaultRecentlyAddedEpisodes.png",
-        1: "DefaultTVShows.png",
-        2: "DefaultMovies.png",
-        3: "DefaultAddonsSearch.png",
-        4: "DefaultAddonGame.png",  # Spiele
-        5: "DefaultLiveTV.png",
-        6: "DefaultFavourites.png",  # Favoriten
-        7: "DefaultUser.png",  # Konto
-    }
-
-    for i, category in enumerate(categories):
-        list_item = xbmcgui.ListItem(label=category)
-
-        # Kodi 21: VideoInfoTag verwenden statt setInfo
-        tag = list_item.getVideoInfoTag()
-        tag.setTitle(category)
-        tag.setGenres(["Streams und Let's Plays"])
-        tag.setMediaType("video")
-
-        # Icon setzen
-        list_item.setArt({"icon": category_icons.get(i, "DefaultFolder.png")})
-
-        url = get_url(action="listing", category=category)
-        is_folder = True
-        xbmcplugin.addDirectoryItem(_HANDLE, url, list_item, is_folder)
-
-    _videothek_folder(_addon.getLocalizedString(30300), "videothek")
+    xbmcplugin.setPluginCategory(_HANDLE, _plugin)
+    for label, route, arguments in (
+        (30312, "videothek", {}), (30313, "stream_archive", {}),
+        (30314, "videothek_playlists", {}), (30315, "listing", {"category": _CATEGORIES[5]}),
+        (30316, "listing", {"category": _CATEGORIES[6]}), (30200, "listing", {"category": _CATEGORIES[7]}),
+    ):
+        _videothek_folder(_addon.getLocalizedString(label), route, **arguments)
     xbmcplugin.addSortMethod(_HANDLE, xbmcplugin.SORT_METHOD_NONE)
     xbmcplugin.endOfDirectory(_HANDLE)
+
+
+def _stream_archive(_params):
+    xbmcplugin.setPluginCategory(_HANDLE, _addon.getLocalizedString(30313))
+    for category, label in zip(get_categories()[:5], (30001, 30002, 30003, 30004, 30321)):
+        _videothek_folder(_addon.getLocalizedString(label), "listing", category=category)
+    xbmcplugin.addSortMethod(_HANDLE, xbmcplugin.SORT_METHOD_NONE)
+    xbmcplugin.endOfDirectory(_HANDLE)
+
 
 
 def list_games():
@@ -1135,15 +1125,19 @@ def show_video_details(episode):
     )
 
 
-def play_video(path, episode, start_offset=0):
-    """Spielt ein Video ab mit Auto-Next Unterstützung"""
+def play_video(path, episode, start_offset=0, *, context=None, expected_id=None):
+    """Resolve an archive stream through the existing playback pathway."""
     start_offset = _non_negative_finite(start_offset, "offset")
     xbmc.log(f"[Gronkh.tv] Playing video: {path}, episode: {episode}", xbmc.LOGINFO)
 
-    # Video-Info holen für nächste Episode
     info = get_video_info(episode)
     video_length = info.get("source_length", 0) if info else 0
-    next_episode = info.get("next", {}) if info else {}
+    backend_video_id = info.get("id") if isinstance(info, dict) else None
+    if expected_id is not None and (expected_id != _optional_uuid(backend_video_id)
+                                    or path != API_BASE + catalog_playlist_path(expected_id)):
+        xbmcplugin.setResolvedUrl(_HANDLE, False, listitem=xbmcgui.ListItem())
+        return
+    session_identity = _session_file_identity() if context else None
 
     play_item = xbmcgui.ListItem(path=path)
     play_item.setProperty("IsPlayable", "true")
@@ -1169,7 +1163,6 @@ def play_video(path, episode, start_offset=0):
     account_mode = progress_sync is not None or _account_progress_enabled()
     resume_record = None if account_mode else get_resume_record(episode, legacy_duration=video_length)
     resume_point = resume_record["position"] if resume_record else 0
-    backend_video_id = info.get("id") if isinstance(info, dict) else None
     if start_offset == 0 and progress_sync is not None and backend_video_id:
         resume_point = _account_resume_offset(progress_sync, backend_video_id, resume_point, duration=video_length)
     xbmc.log(f"[Gronkh.tv] Resume point: {resume_point}", xbmc.LOGINFO)
@@ -1180,21 +1173,22 @@ def play_video(path, episode, start_offset=0):
     elif resume_point > 0:
         tag.setResumePoint(resume_point, video_length)
 
+    watcher = watch_end(xbmc.Player, play_item) if context else None
     xbmcplugin.setResolvedUrl(_HANDLE, True, listitem=play_item)
 
-    # Playback überwachen und ggf. nächste Episode starten
     monitor_playback(
         episode,
-        next_episode,
         progress_sync=progress_sync,
         video_id=backend_video_id,
     )
+    if watcher is not None:
+        _offer_successor(watcher, expected_id, context, None, session_identity)
 
 
 def monitor_playback(
-    episode, next_episode=None, progress_sync=None, video_id=None, generation=None, *, media_matches=None
+    episode, progress_sync=None, video_id=None, generation=None, *, media_matches=None
 ):
-    args = (episode, next_episode, progress_sync, video_id, generation, media_matches)
+    args = (episode, progress_sync, video_id, generation, media_matches)
     if progress_sync is not None or _account_progress_enabled():
         while True:
             with progress_operation(_PROGRESS_SYNC_FILE) as acquired:
@@ -1206,9 +1200,9 @@ def monitor_playback(
 
 
 def _monitor_playback(
-    episode, next_episode=None, progress_sync=None, video_id=None, generation=None, media_matches=None
+    episode, progress_sync=None, video_id=None, generation=None, media_matches=None
 ):
-    """Überwacht die Wiedergabe, speichert Fortschritt und startet ggf. nächste Episode"""
+    """Überwacht die Wiedergabe und speichert Fortschritt."""
     global _PLAYBACK_GENERATION
     if generation is None:
         generation = _begin_playback_generation()
@@ -1329,56 +1323,6 @@ def _monitor_playback(
                 xbmc.log(
                     "[Gronkh.tv] Final local resume point saved: "
                     f"{latest['position']}/{latest['duration']}", xbmc.LOGINFO,
-                )
-
-    # Prüfen ob Video zu Ende geschaut wurde (95%+)
-    if (
-        latest
-        and _is_current_playback_generation(generation)
-        and latest["duration"] > 0
-        and latest["position"] > 0
-    ):
-        progress = (latest["position"] / latest["duration"]) * 100
-        if progress >= 95 and next_episode and next_episode.get("episode"):
-            # Automatisch nächste Episode fragen
-            next_title = next_episode.get(
-                "title", f"Episode {next_episode.get('episode')}"
-            )
-            if xbmcgui.Dialog().yesno(
-                "Nächste Episode",
-                f"Möchtest du die nächste Episode starten?\n\n{next_title}",
-                yeslabel="Ja, weiter!",
-                nolabel="Nein, danke",
-            ):
-                next_ep = next_episode.get("episode")
-                xbmc.log(
-                    f"[Gronkh.tv] Auto-playing next episode: {next_ep}", xbmc.LOGINFO
-                )
-                next_info = get_video_info(next_ep)
-                if not isinstance(next_info, dict):
-                    xbmc.log(
-                        "[Gronkh.tv] Cannot auto-play without backend video metadata",
-                        xbmc.LOGWARNING,
-                    )
-                    return
-                next_video_id = next_info.get("id")
-                if not next_video_id:
-                    xbmc.log(
-                        "[Gronkh.tv] Cannot auto-play without a backend video identity",
-                        xbmc.LOGWARNING,
-                    )
-                    return
-                next_url = get_playlist_url(next_ep)
-                _play_direct(next_url, player)
-
-                # Warten bis nächste Episode startet
-                xbmc.sleep(2000)
-                monitor_playback(
-                    next_ep,
-                    next_info.get("next", {}),
-                    progress_sync=progress_sync,
-                    video_id=next_video_id,
-                    generation=_begin_playback_generation(),
                 )
 
 
@@ -1518,10 +1462,16 @@ def jump_to_chapter(params):
 
 def router(paramstring):
     xbmc.log(f"[Gronkh.tv] Router called with params: {paramstring}", xbmc.LOGINFO)
-    params = dict(parse_qsl(paramstring))
+    params = {}
+    for key, value in parse_qsl(paramstring, keep_blank_values=True):
+        if key in _PLAYLIST_CONTEXT_KEYS:
+            params[key] = "" if key in params else value
+        elif value:
+            params[key] = value
 
     action_handlers = {
         "listing": handle_listing,
+        "stream_archive": _stream_archive,
         "play": handle_play,
         "play_resume": handle_play_resume,
         "play_from_start": handle_play_from_start,
@@ -1540,6 +1490,8 @@ def router(paramstring):
         "videothek_series": _videothek_directory,
         "videothek_games": _videothek_directory,
         "videothek_seasons": _videothek_directory,
+        "videothek_playlists": _videothek_directory,
+        "videothek_playlist_videos": _videothek_directory,
         "videothek_details": _videothek_details,
         "videothek_play": _videothek_play,
         "account_login": handle_account_login,
@@ -1578,7 +1530,8 @@ def _videothek_notice(message):
 
 def _videothek_directory(params):
     action = params["action"]
-    xbmcplugin.setPluginCategory(_HANDLE, _addon.getLocalizedString(30300))
+    xbmcplugin.setPluginCategory(_HANDLE, _addon.getLocalizedString(
+        30314 if action in ("videothek_playlists", "videothek_playlist_videos") else 30312))
     xbmcplugin.setContent(_HANDLE, "videos")
     succeeded = False
     try:
@@ -1609,10 +1562,23 @@ def _videothek_directory(params):
                     if not game or row["slug"] == game:
                         _videothek_folder(row["title"], "videothek_seasons", series=row["id"])
             _videothek_more(params, more)
-        elif action == "videothek_seasons":
-            series = params.get("series")
-            for season in catalog_seasons(series):
-                _videothek_folder(season["title"], "videothek_videos", series=series, season=season["id"])
+        elif action == "videothek_playlists":
+            playlists, more = catalog_playlists(params.get("page", 1))
+            for playlist, (title, seasonal) in playlists.items():
+                if seasonal:
+                    _videothek_folder(title, "videothek_seasons", series=playlist)
+                else:
+                    _videothek_folder(title, "videothek_playlist_videos", playlist=playlist)
+            _videothek_more(params, more)
+        elif action in ("videothek_seasons", "videothek_playlist_videos"):
+            playlist = catalog_playlist(params.get("series") if action == "videothek_seasons" else params.get("playlist"))
+            playlist_id = playlist["id"]
+            if playlist["is_season_mode"]:
+                for season in catalog_seasons(playlist_id):
+                    _videothek_folder(season["title"], "videothek_videos", series=playlist_id, season=season["id"])
+            else:
+                _list_videothek_videos(dict(action="videothek_playlist_videos", playlist=playlist_id,
+                                            page=params.get("page", 1)))
         else:
             _list_videothek_videos(params)
         succeeded = True
@@ -1637,13 +1603,20 @@ def _videothek_search(_params):
 
 def _refresh_videothek_listing():
     base, _, query = xbmc.getInfoLabel("Container.FolderPath").partition("?")
-    if base == _URL and dict(parse_qsl(query)).get("action") == "videothek_videos":
+    if base == _URL and dict(parse_qsl(query)).get("action") in (
+        "videothek_videos", "videothek_playlist_videos", "videothek_seasons",
+    ):
         xbmc.executebuiltin("Container.Refresh")
 
 
 def _list_videothek_videos(params):
-    rows, more = catalog_videos(**{key: params[key] for key in ("page", "query", "tag", "order", "series", "season")
-                                   if key in params})
+    playlist = _optional_uuid(params.get("playlist"))
+    if playlist:
+        rows, more = catalog_playlist_videos(playlist, params.get("page", 1))
+    else:
+        rows, more = catalog_videos(**{key: params[key] for key in ("page", "query", "tag", "order", "series", "season")
+                                       if key in params})
+    series, season = _optional_uuid(params.get("series")), _optional_uuid(params.get("season"))
     progress = _listing_account_progress(rows, uuid_only=True) if rows else {}
     account_mode = _account_progress_enabled()
     major = xbmc.getInfoLabel("System.BuildVersion").partition(".")[0]
@@ -1680,13 +1653,24 @@ def _list_videothek_videos(params):
         if status:
             plot = video["series_title"] or video["description"]
             tag.setPlot("\n\n".join(filter(None, (status, plot))))
-        details = get_url(action="videothek_details", id=video_id)
+        episode = video["episode"]
+        playback_context = {}
+        if playlist:
+            playback_context = {"playlist": playlist, "entry": video["entry"]}
+        elif series and season:
+            playback_context = {"series": series, "season": season}
+        details = (get_url(action="show_details", episode=episode) if episode is not None
+                   else get_url(action="videothek_details", id=video_id))
         context = [(details_label(), f"RunPlugin({details})")]
-        if video["series_id"]:
-            series_url = get_url(action="videothek_seasons", series=video["series_id"])
-            context.append((_addon.getLocalizedString(30305), f"Container.Update({series_url})"))
+        for label, action, target in playlist_jumps(playback_context):
+            context.append((_addon.getLocalizedString(label), f"Container.Update({get_url(action=action, **target)})"))
         item.addContextMenuItems(context)
-        xbmcplugin.addDirectoryItem(_HANDLE, get_url(action="videothek_play", id=video_id), item, False)
+        if episode is None:
+            route = get_url(action="videothek_play", id=video_id, **playback_context)
+        else:
+            route = get_url(action="play", video=episode, id=video_id, **playback_context)
+            item.setProperty("IsPlayable", "true")
+        xbmcplugin.addDirectoryItem(_HANDLE, route, item, False)
     _videothek_more(params, more)
     if not rows and more is None:
         _videothek_notice(30308)
@@ -1731,15 +1715,37 @@ def _videothek_apply_progress(tag, progress, duration, *, resume=True):
     return 0
 
 
-def _videothek_media_matches(player, url, video_id):
+def _playback_context(params):
+    return {key: params[key] for key in _PLAYLIST_CONTEXT_KEYS if key in params}
+
+
+def _offer_successor(watcher, video_id, context, detail, session_identity):
+    monitor = xbmc.Monitor()
+
+    def valid():
+        return watcher.ready(monitor) and _session_file_identity() == session_identity
+
+    try:
+        if not watcher.wait(monitor) or not valid():
+            return
+        successor = catalog_successor(video_id, context, detail, valid=valid)
+        if successor and valid():
+            title, route = successor
+            message = _addon.getLocalizedString(30320).format(title=title)
+            if xbmcgui.Dialog().yesno(_plugin, message) and valid():
+                xbmc.executebuiltin(f"PlayMedia({get_url(**route)},noresume)")
+    except (RuntimeError, ValueError) as exc:
+        xbmc.log(f"[Gronkh.tv] Continuation unavailable ({type(exc).__name__})", xbmc.LOGWARNING)
+
+
+def _videothek_media_matches(player, url, video_id, context):
     try:
         path = player.getPlayingFile().partition("|")[0]
         if path == url:
             return True
         base, _, query = path.partition("?")
-        return base == _URL and sorted(parse_qsl(query, keep_blank_values=True)) == [
-            ("action", "videothek_play"), ("id", video_id),
-        ]
+        route = dict(context, action="videothek_play", id=video_id)
+        return base == _URL and sorted(parse_qsl(query, keep_blank_values=True)) == sorted(route.items())
     except (AttributeError, RuntimeError, ValueError):
         return False
 
@@ -1747,10 +1753,11 @@ def _videothek_media_matches(player, url, video_id):
 def _videothek_play(params):
     try:
         path = catalog_playlist_path(params.get("id"))
+        context = _playback_context(params)
         if _HANDLE == -1:
             # Non-playable plugin rows run as scripts. Resolve the same UUID on
             # a fresh item without the listing bookmark or a native resume menu.
-            route = get_url(action="videothek_play", id=_optional_uuid(params["id"]))
+            route = get_url(action="videothek_play", id=_optional_uuid(params["id"]), **context)
             xbmc.executebuiltin(f"PlayMedia({route},noresume)")
             return
         identity = _session_file_identity()
@@ -1774,8 +1781,12 @@ def _videothek_play(params):
                     local_offset=0, aborted=xbmc.Monitor().abortRequested,
                 )
 
+            watcher = None
+
             def media_matches(player):
-                return _videothek_media_matches(player, url, video_id)
+                if watcher is not None:
+                    return watcher.owns_item()
+                return _videothek_media_matches(player, url, video_id, context)
 
             if progress_sync is None or not progress_sync.is_active():
                 progress = progress_sync = None
@@ -1807,9 +1818,12 @@ def _videothek_play(params):
             item.setProperty("IsPlayable", "true")
             if _session_file_identity() != identity:
                 raise AuthenticationError("GronkhTV login changed before playback")
+            watcher = watch_end(xbmc.Player, item) if context or (video["series_id"] and video["season_id"]) else None
             xbmcplugin.setResolvedUrl(_HANDLE, True, listitem=item)
             if progress_sync is not None and not already_playing:
                 monitor_playback(None, progress_sync=progress_sync, video_id=video_id, media_matches=media_matches)
+            if watcher is not None:
+                _offer_successor(watcher, video_id, context, video, identity)
             return
         else:
             _videothek_notice(30309)
@@ -1832,7 +1846,15 @@ def handle_listing(params):
 
 def handle_play(params):
     episode = _positive_int(params.get("video"), "episode")
-    play_video(get_playlist_url(episode), episode)
+    context = _playback_context(params)
+    if context:
+        video_id = _optional_uuid(params.get("id"))
+        if not video_id:
+            xbmcplugin.setResolvedUrl(_HANDLE, False, listitem=xbmcgui.ListItem())
+            return
+        play_video(get_playlist_url(episode), episode, context=context, expected_id=video_id)
+    else:
+        play_video(get_playlist_url(episode), episode)
 
 
 def handle_add_favorite(params):

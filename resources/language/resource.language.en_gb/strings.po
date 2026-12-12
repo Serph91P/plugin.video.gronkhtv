@@ -223,3 +223,43 @@ msgstr "Sign in under Account again or check your access to this video"
 msgctxt "#30311"
 msgid "Enable account playback and make sure InputStream Adaptive is available"
 msgstr "Enable account playback and make sure InputStream Adaptive is available"
+
+msgctxt "#30312"
+msgid "Let's Plays"
+msgstr "Let's Plays"
+
+msgctxt "#30313"
+msgid "Stream archive"
+msgstr "Stream archive"
+
+msgctxt "#30314"
+msgid "Playlists"
+msgstr "Playlists"
+
+msgctxt "#30315"
+msgid "Live"
+msgstr "Live"
+
+msgctxt "#30316"
+msgid "Favorites"
+msgstr "Favourites"
+
+msgctxt "#30317"
+msgid "Go to season"
+msgstr "Go to season"
+
+msgctxt "#30318"
+msgid "Go to series"
+msgstr "Go to series"
+
+msgctxt "#30319"
+msgid "Go to playlist"
+msgstr "Go to playlist"
+
+msgctxt "#30320"
+msgid "Next episode: {title}"
+msgstr "Next episode: {title}"
+
+msgctxt "#30321"
+msgid "Browse by game"
+msgstr "Browse by game"

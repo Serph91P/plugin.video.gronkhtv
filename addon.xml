@@ -13,8 +13,8 @@
         <language>de</language>
         <summary lang="en_GB">Watch videos from gronkh.tv!</summary>
         <summary lang="de_DE">Schaue Videos von gronkh.tv!</summary>
-        <description lang="en_GB">gronkh.tv is an online video service that offers full-length streams of Gronkh and potentially other Let's Players. Features: Account session, archive playback, Twitch live streams, thumbnails, resume playback, favorites, game filter, chapter markers, auto-next episode.</description>
-        <description lang="de_DE">gronkh.tv ist ein online Video-Streaming-Dienst und bietet Zugang zum Stream-Archiv von Gronkh. Features: Kontositzung, Archiv-Wiedergabe, Twitch-Livestreams, Thumbnails, Wiedergabe fortsetzen, Favoriten, Spiele-Filter, Kapitel-Marker, automatisch nächste Episode.</description>
+        <description lang="en_GB">gronkh.tv is an online video service that offers full-length streams of Gronkh and potentially other Let's Players. Features: Account session, archive playback, public playlists, Twitch live streams, thumbnails, resume playback, favorites, game filter, chapter markers, next-episode prompt.</description>
+        <description lang="de_DE">gronkh.tv ist ein online Video-Streaming-Dienst und bietet Zugang zum Stream-Archiv von Gronkh. Features: Kontositzung, Archiv-Wiedergabe, öffentliche Playlists, Twitch-Livestreams, Thumbnails, Wiedergabe fortsetzen, Favoriten, Spiele-Filter, Kapitel-Marker, Dialog zur nächsten Folge.</description>
         <news>v2.3.5 (21.09.26)
 - DE: Konto-Einstellungen zeigen nur die passende Anmeldeaktion und den sichtbaren Kontonamen
 - EN: Account settings show only the matching sign-in action and visible account name
