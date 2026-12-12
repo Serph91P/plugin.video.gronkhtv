@@ -372,7 +372,10 @@ def catalog_video_by_id(video_id, session=None):
 def canonical_season(video_id, detail):
     if not detail or detail.get("id") != video_id or not detail.get("series_id") or not detail.get("season_id"):
         return None
-    series, season = detail["series_id"], detail["season_id"]
+    return catalog_season_context(detail["series_id"], detail["season_id"])
+
+
+def catalog_season_context(series, season):
     playlist = catalog_playlist(series)
     if playlist.get("is_official") is not True or not playlist["is_season_mode"]:
         return None

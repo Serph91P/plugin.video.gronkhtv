@@ -74,6 +74,9 @@ def test_catalog_series_game_relation_and_season_paging(monkeypatch):
 
 @pytest.fixture
 def kodi(plugin, monkeypatch):
+    # Listing tests opt in to public video/playlist details explicitly.
+    monkeypatch.setattr(api, 'get_json', lambda path: {'data': None})
+
     class Item:
         def __init__(self, label='', path=''):
             self.label, self.path = label, path
@@ -184,6 +187,41 @@ def entry(entry_id, video_row, position):
     return {'id': entry_id, 'playlist_id': SERIES_B, 'position': position, 'video': video_row}
 
 
+@pytest.mark.parametrize('query', ['', '&query=title'])
+@pytest.mark.parametrize('proof', ['official', 'wrong-uuid', 'private', 'community', 'wrong-season', 'offline'])
+def test_contextless_listing_jumps_only_to_verified_official_season(plugin, kodi, monkeypatch, query, proof):
+    # List metadata is only a hint; the matching UUID detail determines the jump target.
+    hint = video(A)
+    hint['meta']['season'] = video(B)['meta']['season']
+    detail = video(B if proof == 'wrong-uuid' else A)
+    season = dict(detail['meta']['season'], meta={
+        'playlist_id': SERIES_B if proof == 'wrong-season' else SERIES, 'is_public': True,
+    })
+    monkeypatch.setattr(api, 'post_json', lambda path, payload: page([hint], 1, 1))
+    responses = {
+        f'/videos/{A}': {'data': detail},
+        f'/playlists/{SERIES}': {'data': playlist(SERIES, seasonal=True, official=proof != 'community',
+                                                 access=int(proof == 'private'))},
+        f'/playlists/{SERIES}/seasons': {'data': [season]},
+    }
+
+    def get(path):
+        if proof == 'offline':
+            raise RuntimeError('fixture API unavailable')
+        return responses[path]
+
+    monkeypatch.setattr(api, 'get_json', get)
+    plugin.router('action=videothek_videos' + query)
+    [(url, item, folder)] = kodi.items
+    assert kodi.ended[-1]['succeeded'] and not folder
+    assert dict(parse_qsl(urlsplit(url).query)) == {'action': 'videothek_play', 'id': A}
+    assert item.context[0][1].startswith('RunPlugin(')
+    assert item.context[1:] == ([
+        ('30317', f'Container.Update(plugin://plugin.video.gronkhtv/?action=videothek_videos&series={SERIES}&season={SEASON})'),
+        ('30318', f'Container.Update(plugin://plugin.video.gronkhtv/?action=videothek_seasons&series={SERIES})'),
+    ] if proof == 'official' else [])
+
+
 def test_flat_public_playlist_opens_videos_with_entry_context_and_legacy_link(plugin, kodi, monkeypatch):
     stream = video(B, kind='stream')
     stream['meta']['episode'] = '1135'
@@ -238,6 +276,8 @@ def test_flat_stream_uses_verified_nested_uuid_for_existing_archive_resume(plugi
 
     monkeypatch.setattr(plugin, '_account_resume_offset', server_resume)
     progress_ids = []
+    monkeypatch.setattr(plugin.xbmc, 'Player', type('Player', (), {'getPlayingItem': lambda self: None}))
+    monkeypatch.setattr(plugin.xbmc, 'Monitor', lambda: types.SimpleNamespace(waitForAbort=lambda _: True))
     monkeypatch.setattr(plugin, 'monitor_playback', lambda ep, *args, **kw: progress_ids.append((ep, kw['video_id'])))
     plugin.router(f'action=play&video=1135&id={B}&playlist={SERIES_B}&entry={SEASON_B}')
     [(ok, item)] = kodi.playback
@@ -247,6 +287,70 @@ def test_flat_stream_uses_verified_nested_uuid_for_existing_archive_resume(plugi
         assert playback == [path] and returned_resume == [(B, 300)] and progress_ids == [(1135, B)]
     else:
         assert not playback and not returned_resume and not progress_ids
+
+
+@pytest.mark.parametrize('flow', ['idle', 'delayed', 'not-started', 'replaced', 'switch-during-read'])
+def test_flat_stream_saves_only_its_own_resolved_items_time(plugin, kodi, monkeypatch, flow):
+    path = f'{api.API_BASE}/videos/{B}/playlist'
+    # Even another instance of the same stream is foreign.
+    foreign = plugin.xbmcgui.ListItem(path='/fixture/foreign.mp4' if flow == 'delayed' else path)
+    current = foreign if flow in ('delayed', 'not-started') else None
+    writes = []
+
+    class Player:
+        def getPlayingItem(self):
+            return current
+
+        def isPlaying(self):
+            return current is not None
+
+        isPlayingVideo = isPlaying
+
+        def getPlayingFile(self):
+            return foreign.path if current is foreign else path
+
+        def getTime(self):
+            nonlocal current
+            if flow == 'switch-during-read':
+                current = foreign
+            return 230 if current is foreign else 9
+
+        def getTotalTime(self):
+            return 300
+
+        def getSpeed(self):
+            return 1
+
+    def resolve(handle, ok, listitem):
+        nonlocal current
+        kodi.playback.append((ok, listitem))
+        if flow not in ('delayed', 'not-started'):
+            current = listitem
+
+    def wait(seconds):
+        nonlocal current
+        if flow == 'delayed' and current is foreign:
+            current = kodi.playback[-1][1]
+        elif flow == 'replaced' and current is not None and current is not foreign:
+            current = foreign
+        elif flow != 'not-started' or seconds == 1:
+            current = None
+        return False
+
+    sync = types.SimpleNamespace(is_active=lambda: True, flush_pending=lambda **kw: None,
+                                 record_position=lambda *a, **k: writes.append((a, k)) or 'synchronized')
+    monkeypatch.setattr(plugin, 'get_playlist_url', lambda episode: path)
+    monkeypatch.setattr(plugin, 'get_video_info', lambda episode: {'id': B, 'source_length': 300})
+    monkeypatch.setattr(plugin, '_configure_authenticated_playback', lambda *a: False)
+    monkeypatch.setattr(plugin, '_account_progress_sync', lambda: sync)
+    monkeypatch.setattr(plugin, '_account_resume_offset', lambda *a, **k: 0)
+    monkeypatch.setattr(plugin.xbmcplugin, 'setResolvedUrl', resolve)
+    monkeypatch.setattr(plugin.xbmc, 'Player', Player)
+    monkeypatch.setattr(plugin.xbmc, 'Monitor', lambda: types.SimpleNamespace(
+        waitForAbort=wait, abortRequested=lambda: False))
+    plugin.router(f'action=play&video=1135&id={B}&playlist={SERIES_B}&entry={SEASON_B}')
+    assert kodi.playback[0][0]
+    assert writes == ([] if flow in ('not-started', 'switch-during-read') else [((B, 9.0, 300.0), {'event': 'stop'})])
 
 
 def test_game_picker_opens_its_series_even_without_category_videos(plugin, kodi, monkeypatch):

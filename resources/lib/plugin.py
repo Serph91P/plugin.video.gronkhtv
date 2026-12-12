@@ -36,6 +36,7 @@ from gronkhtv_api import (
     catalog_playlist_path,
     catalog_playlist_videos,
     catalog_playlists,
+    catalog_season_context,
     catalog_seasons,
     catalog_series,
     catalog_successor,
@@ -1176,12 +1177,11 @@ def play_video(path, episode, start_offset=0, *, context=None, expected_id=None)
     watcher = watch_end(xbmc.Player, play_item) if context else None
     xbmcplugin.setResolvedUrl(_HANDLE, True, listitem=play_item)
 
-    monitor_playback(
-        episode,
-        progress_sync=progress_sync,
-        video_id=backend_video_id,
-    )
+    if not context:
+        monitor_playback(episode, progress_sync=progress_sync, video_id=backend_video_id)
     if watcher is not None:
+        monitor_playback(episode, progress_sync=progress_sync, video_id=backend_video_id,
+                         media_matches=lambda _player: watcher.owns_item())
         _offer_successor(watcher, expected_id, context, None, session_identity)
 
 
@@ -1238,7 +1238,7 @@ def _monitor_playback(
                 return
             try:
                 if media_matches is not None:
-                    if progress_sync is None or not progress_sync.is_active():
+                    if progress_sync is not None and not progress_sync.is_active():
                         return
                     if not media_matches(player):
                         return
@@ -1622,6 +1622,14 @@ def _list_videothek_videos(params):
     major = xbmc.getInfoLabel("System.BuildVersion").partition(".")[0]
     # Nexus opens the native resume menu even on non-playable plugin rows.
     native_bookmark = major.isdecimal() and int(major) >= 21
+
+    @lru_cache(maxsize=None)
+    def verified_jump(series_id, season_id):
+        try:
+            return catalog_season_context(series_id, season_id) or {}
+        except (RuntimeError, ValueError):
+            return {}
+
     for video in rows:
         video_id = video["id"]
         duration = video["video_length"]
@@ -1662,7 +1670,16 @@ def _list_videothek_videos(params):
         details = (get_url(action="show_details", episode=episode) if episode is not None
                    else get_url(action="videothek_details", id=video_id))
         context = [(details_label(), f"RunPlugin({details})")]
-        for label, action, target in playlist_jumps(playback_context):
+        jump_context = playback_context
+        if not jump_context and video["series_id"]:
+            try:
+                detail = catalog_video_by_id(video_id)
+            except (RuntimeError, ValueError):
+                pass  # An optional context menu must not break the listing.
+            else:
+                if detail["series_id"] and detail["season_id"]:
+                    jump_context = verified_jump(detail["series_id"], detail["season_id"])
+        for label, action, target in playlist_jumps(jump_context):
             context.append((_addon.getLocalizedString(label), f"Container.Update({get_url(action=action, **target)})"))
         item.addContextMenuItems(context)
         if episode is None:
