@@ -1107,6 +1107,7 @@ def test_context_menu_preserves_resume_chapter_action_order_and_urls(
         "get_resume_record",
         lambda episode, legacy_duration=0: {"position": 75.0, "duration": 300.0},
     )
+    monkeypatch.setattr(plugin, "is_watched", lambda episode: False)
     monkeypatch.setattr(plugin, "is_favorite", lambda episode: False)
     monkeypatch.setattr(
         plugin.xbmcplugin,
@@ -1142,6 +1143,8 @@ def test_context_menu_preserves_resume_chapter_action_order_and_urls(
         ),
     ]
     assert "action=add_favorite&episode=1105&video_data=" in items[0].context_menu[3][1]
+    assert items[0].tag.calls["setPlaycount"] == [((0,), {})]
+    assert items[0].tag.calls["setResumePoint"] == [((75.0, 300.0), {})]
 
 
 def test_listing_marks_persisted_watched_episode_without_a_resume_point(plugin, monkeypatch):

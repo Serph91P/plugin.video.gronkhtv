@@ -389,19 +389,32 @@ def catalog_official_views(page=1, cursor=None):
 def catalog_series(page):
     page = _positive_int(page, "page")
     response = get_json(f"/playlists?page={page}")
+    try:
+        raw, last, _ = _ordered_page(response, page, None)
+        complete = page == last == 1 and all(isinstance(row, dict) for row in raw)
+    except ValueError:
+        complete = False
     series = {}
     for row in _rows(unwrap_data(response)):
         series_id = _optional_uuid(row.get("id"))
         title = _text(row.get("title"))
-        if (not series_id or not title or not _public_playlist(row) or not row["is_season_mode"]
-                or row.get("is_official") is not True
-                or _as_int(_mapping(row.get("meta")).get("season_count"), 0) <= 0):
+        if (type(row.get("access_type")) is not int or any(type(row.get(key)) is not bool for key in
+                ("is_watch_later", "is_season_mode", "is_official"))):
+            complete = False
+        if not (_public_playlist(row) and row["is_season_mode"] and row.get("is_official") is True):
             continue
         category = _normalize_category(row.get("category"))
+        count = _mapping(row.get("meta")).get("season_count")
+        slug = _text(category["slug"])
+        if (type(count) is not int or count < 0
+                or count and (not slug or not series_id or not title or series_id in series)):
+            complete = False
+        if not series_id or not title or _as_int(count, 0) <= 0:
+            continue
         series.setdefault(series_id, {
-            "id": series_id, "title": title, "game": category["title"], "slug": _text(category["slug"]),
+            "id": series_id, "title": title, "game": category["title"], "slug": slug, "season_count": count,
         })
-    return list(series.values()), _next_page(response, page)
+    return list(series.values()), _next_page(response, page), complete
 
 
 def _public_playlist(row):
@@ -446,9 +459,21 @@ def catalog_playlist_videos(playlist, page=1):
             if (video := _flat_playlist_video(row, playlist))], _next_page(response, page)
 
 
-def catalog_seasons(series):
+def catalog_seasons(series, *, single=False):
+    series = _uuid(series)
+    response = get_json(f"/playlists/{series}/seasons")
+    rows = unwrap_data(response)
+    if single:
+        # This endpoint returns the whole season array without pagination.
+        if (not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict)
+                or not isinstance(response, dict) or "meta" in response or "links" in response):
+            return []
+        meta = _mapping(rows[0].get("meta"))
+        if (meta.get("is_public") is not True or _optional_uuid(meta.get("playlist_id")) != series
+                or type(meta.get("video_count")) is not int or meta["video_count"] <= 0):
+            return []
     return [{"id": season, "title": _text(row.get("title"))}
-            for row in _rows(unwrap_data(get_json(f"/playlists/{_uuid(series)}/seasons")))
+            for row in _rows(rows)
             if (season := _optional_uuid(row.get("id")))]
 
 

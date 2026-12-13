@@ -1042,7 +1042,7 @@ def list_videos(category, offset=0, search_str="", game_id=None):
         tag.setPremiered(video.get("created_at", ""))
         tag.setFirstAired(video.get("created_at", ""))
         tag.setPlot(plot)
-        tag.setPlaycount(1 if watched or (not account_mode and resume_point > 0) else 0)
+        tag.setPlaycount(int(watched))
         if account_mode:
             list_item.setProperty("OverrideInfotag", "true")
 
@@ -1609,11 +1609,26 @@ def _videothek_directory(params):
             for tag, title in catalog_tags():
                 _videothek_folder(title, "videothek_videos", tag=tag)
         elif action in ("videothek_games", "videothek_series"):
-            rows, more = catalog_series(params.get("page", 1))
+            rows, more, complete = catalog_series(params.get("page", 1))
             game = params.get("game")
             if action == "videothek_games":
-                games = {row["slug"]: row["game"] for row in rows if row["slug"] and row["game"]}
-                for slug, title in games.items():
+                games = {}
+                for row in rows:
+                    if row["slug"]:
+                        games.setdefault(row["slug"], []).append(row)
+                for slug, matches in games.items():
+                    title = next((row["game"] for row in reversed(matches) if row["game"]), "")
+                    if not title:
+                        continue
+                    if complete and len(matches) == 1 and matches[0]["season_count"] == 1:
+                        series = matches[0]["id"]
+                        try:
+                            seasons = catalog_seasons(series, single=True)
+                        except (RuntimeError, ValueError, HTTPException):
+                            seasons = []
+                        if seasons:
+                            _videothek_folder(title, "videothek_videos", series=series, season=seasons[0]["id"])
+                            continue
                     # Start at page 1: matching series can precede this page.
                     _videothek_folder(title, "videothek_series", game=slug)
             else:

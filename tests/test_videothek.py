@@ -47,7 +47,7 @@ def test_series_excludes_flat_private_community_and_empty_season_lists(monkeypat
             dict(series_row(SERIES, 'Empty'), meta={'season_count': 0})]
     responses = {1: page(rows, 1, 2), 2: page([series_row(SERIES, 'Actual series')], 2, 2)}
     monkeypatch.setattr(api, 'get_json', lambda path: responses[int(path.split('=')[-1])])
-    assert api.catalog_series(1) == ([], 2)
+    assert api.catalog_series(1) == ([], 2, False)
     assert [row['title'] for row in api.catalog_series(2)[0]] == ['Actual series']
     assert set(api.catalog_playlists(1)[0]) == {A, B, SERIES}
 
@@ -250,7 +250,8 @@ def test_catalog_series_game_relation_and_season_paging(monkeypatch):
         }[path]
 
     monkeypatch.setattr(api, 'get_json', get)
-    assert api.catalog_series(1) == ([{'id': SERIES, 'title': 'Series', 'game': 'Game', 'slug': '0-game'}], None)
+    assert api.catalog_series(1) == ([{'id': SERIES, 'title': 'Series', 'game': 'Game', 'slug': '0-game',
+                                      'season_count': 1}], None, False)
     assert api.catalog_seasons(SERIES) == [{'id': SEASON, 'title': 'Season'}]
     rows, more = api.catalog_videos(page=2, series=SERIES, season=SEASON)
     assert [v['id'] for v in rows] == [A]
@@ -692,6 +693,85 @@ def test_game_picker_opens_its_series_even_without_category_videos(plugin, kodi,
         assert [item.label for _, item, _ in kodi.items] == [label]
         selected = kodi.items[0][0]
     assert 'action=videothek_play' in selected
+
+
+@pytest.mark.parametrize(('case', 'direct'), [
+    ('single', True), ('second-series', False), ('second-season', False),
+    ('partial-page', False), ('last-page', False), ('truncated-page', False),
+    ('empty-seasons', False), ('season-error', False), ('wrong-parent', False),
+    ('malformed-neighbor', False), ('unknown-visibility', False),
+    ('season-pagination', False), ('stale-season-count', False),
+])
+def test_game_picker_shortens_only_a_proven_single_series_and_season(plugin, kodi, monkeypatch, case, direct):
+    game = {'title': 'Zelda fixture', 'meta': {'slug': '0-zelda'}}
+    listing = [series_row(SERIES, 'Series title', game)]
+    if case == 'second-series':
+        listing.append(series_row(SERIES_B, 'Series title', game))
+    if case == 'second-season':
+        listing[0] = dict(listing[0], meta={'season_count': 2})
+    if case == 'malformed-neighbor':
+        listing.append(series_row(None, 'Potential other series', game))
+    if case == 'unknown-visibility':
+        listing.append(dict(series_row(SERIES_B, 'Potential other series', game), access_type=None))
+    number = 2 if case == 'last-page' else 1
+    last = 2 if case in ('partial-page', 'last-page') else 1
+    start = (number - 1) * 50 + 1
+    result = {'data': listing, 'meta': {'current_page': number, 'last_page': last, 'per_page': 50,
+                                         'from': start, 'to': start + len(listing) - 1,
+                                         'total': 51 if last == 2 else len(listing) + int(case == 'truncated-page')}}
+    if case == 'partial-page':
+        # Valid first page of a paginated catalog: only one visible match.
+        listing.extend([playlist(A)] * 49)
+        result['meta']['to'] = 50
+    season = {'id': SEASON, 'title': 'Different season title',
+              'meta': {'playlist_id': SERIES_B if case == 'wrong-parent' else SERIES,
+                       'is_public': True, 'video_count': 31}}
+    season_reads = []
+
+    def get(path):
+        if path == f'/playlists?page={number}':
+            return result
+        if path == f'/playlists/{SERIES}/seasons':
+            season_reads.append(path)
+            if case == 'season-error':
+                raise RuntimeError('fixture upstream unavailable')
+            payload = {'data': [] if case == 'empty-seasons' else [season]}
+            if case == 'stale-season-count':
+                payload['data'].append(dict(season, id=SEASON_B))
+            if case == 'season-pagination':
+                payload['meta'] = {'current_page': 1, 'last_page': 2}
+            return payload
+        if path == f'/playlists/{SERIES}/seasons/{SEASON}/videos?page=1':
+            return page([video(A)], 1, 2)
+        if path == f'/playlists/{SERIES}/seasons/{SEASON}/videos?page=2':
+            return page([video(B)], 2, 2)
+        pytest.fail(f'unexpected catalog request {path}')
+
+    monkeypatch.setattr(api, 'get_json', get)
+    plugin.router(f'action=videothek_games&page={number}')
+    route = next(urlsplit(url).query for url, item, folder in kodi.items if folder and item.label == 'Zelda fixture')
+    target = dict(parse_qsl(route))
+    if not direct:
+        assert target == {'action': 'videothek_series', 'game': '0-zelda'}
+        if case in ('second-series', 'second-season', 'partial-page', 'last-page', 'truncated-page',
+                    'malformed-neighbor', 'unknown-visibility'):
+            assert not season_reads
+        assert kodi.ended[-1]['succeeded']
+        return
+    assert target == {'action': 'videothek_videos', 'series': SERIES, 'season': SEASON}
+    assert len(season_reads) == 1
+    kodi.items.clear()
+    plugin.router(route)
+    first, more = kodi.items
+    assert dict(parse_qsl(urlsplit(first[0]).query)) == {
+        'action': 'videothek_play', 'id': A, 'series': SERIES, 'season': SEASON,
+    }
+    assert not first[2]
+    jump = f'Container.Update(plugin://plugin.video.gronkhtv/?action=videothek_videos&series={SERIES}&season={SEASON})'
+    assert any(command == jump for _, command in first[1].context)
+    kodi.items.clear()
+    plugin.router(urlsplit(more[0]).query)
+    assert [(item.label, folder) for _, item, folder in kodi.items] == [(B, False)]
 
 
 def test_archive_game_picker_uses_nested_counts_and_paginates_without_probing_each_game(plugin, kodi, monkeypatch):
