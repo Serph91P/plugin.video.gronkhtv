@@ -11,6 +11,7 @@ import threading
 from functools import lru_cache
 from hashlib import sha256
 from http.client import HTTPException
+from uuid import uuid4
 import time
 import xbmcvfs
 import os
@@ -98,6 +99,8 @@ _FAVORITES_FILE = os.path.join(_ADDON_DATA, "favorites.json")
 _ACCOUNT_COOKIE_FILE = os.path.join(_ADDON_DATA, "account", "cookies.txt")
 _PROGRESS_SYNC_FILE = os.path.join(_ADDON_DATA, "account", "progress-sync.sqlite3")
 _WATCHED_READBACK = "gronkhtv.confirmed-watched"
+_WATCHED_LIST_INSTANCE = "gronkhtv.watched-list-instance"
+_WATCHED_REFRESH_INSTANCE = "gronkhtv.watched-refresh-instance"
 
 
 def _sync_account_indicator_from_storage():
@@ -440,7 +443,7 @@ def _listing_account_progress(videos, timeout_seconds=2.25, maximum_reads=None, 
     if progress_sync is None:
         return {}
     deadline = time.monotonic() + timeout_seconds
-    confirmed = _take_watched_readback(videos)
+    confirmed = _watched_readback(videos)
     results = ({(video["id"] if uuid_only else video.get("episode")): confirmed["progress"]
                 for video in videos if isinstance(video, dict) and _matches_watched_readback(video, confirmed)}
                if confirmed else {})
@@ -885,6 +888,8 @@ def list_videos(category, offset=0, search_str="", game_id=None):
     has_playlist_favorites = favorites_view and _list_kodi_playlist_favorites()
     account_progress = _listing_account_progress(videos)
     account_mode = _account_progress_enabled()
+    if account_mode:
+        xbmcplugin.setProperty(_HANDLE, _WATCHED_LIST_INSTANCE, uuid4().hex)
 
     for video in videos:
         list_item = xbmcgui.ListItem(label=video["title"])
@@ -1693,6 +1698,8 @@ def _list_videothek_videos(params):
     series, season = _optional_uuid(params.get("series")), _optional_uuid(params.get("season"))
     progress = _listing_account_progress(rows, uuid_only=True) if rows else {}
     account_mode = _account_progress_enabled()
+    if account_mode:
+        xbmcplugin.setProperty(_HANDLE, _WATCHED_LIST_INSTANCE, uuid4().hex)
     major = xbmc.getInfoLabel("System.BuildVersion").partition(".")[0]
     # Nexus opens the native resume menu even on non-playable plugin rows.
     native_bookmark = major.isdecimal() and int(major) >= 21
@@ -2199,8 +2206,8 @@ def _matches_watched_readback(video, confirmed):
     return confirmed["episode"] is not None and video.get("episode") == confirmed["episode"]
 
 
-def _take_watched_readback(videos):
-    """Use one confirmed server read across Kodi's separate action and directory invocations."""
+def _watched_readback(videos):
+    """Share the server read during GUI dispatch; directory readers never consume it."""
     listing = _invoked_watched_listing()
     if not listing:
         return None
@@ -2209,14 +2216,41 @@ def _take_watched_readback(videos):
     if not value:
         return None
     confirmed = json.loads(value)
-    if (confirmed["expires"] < time.monotonic()
-            or tuple(confirmed["session"]) != _session_file_identity()):
-        window.clearProperty(_WATCHED_READBACK)
-    elif (listing == confirmed["listing"] and listing == _watched_listing_key(xbmc.getInfoLabel("Container.FolderPath"))
-          and any(isinstance(video, dict) and _matches_watched_readback(video, confirmed) for video in videos)):
-        window.clearProperty(_WATCHED_READBACK)
+    if (confirmed["expires"] >= time.monotonic()
+            and tuple(confirmed["session"]) == _session_file_identity()
+            and listing == confirmed["listing"]
+            and listing == _watched_listing_key(xbmc.getInfoLabel("Container.FolderPath"))
+            and any(isinstance(video, dict) and _matches_watched_readback(video, confirmed) for video in videos)):
         return confirmed
     return None
+
+
+def _refresh_watched_listing(window_id, instance, confirmed):
+    window = xbmcgui.Window(window_id)
+    home = xbmcgui.Window(10000)
+    # The dialog's unload action checks the live instance and refreshes in the
+    # same GUI-thread turn. A Python check followed by a builtin cannot do that.
+    dispatch = xbmcgui.WindowXMLDialog("gronkhtv-watched-refresh.xml", _addon.getAddonInfo("path"), "Default")
+    dispatch.setProperty(_WATCHED_REFRESH_INSTANCE, instance)
+    window.setProperty(_WATCHED_READBACK, json.dumps(confirmed))
+    try:
+        dispatch.show()
+        dialog_id = xbmcgui.getCurrentWindowDialogId()
+        if (dialog_id <= 0 or xbmcgui.Window(dialog_id).getProperty(_WATCHED_REFRESH_INSTANCE) != instance
+                or not _account_progress_enabled() or confirmed["session"] != _session_file_identity()):
+            dispatch.close()
+            return
+        home.setProperty(_WATCHED_REFRESH_INSTANCE, instance)
+        # A synchronous WindowXMLDialog.close() holds the GIL while the GUI
+        # reloads the Python directory. Queue only the close, not the refresh.
+        xbmc.executebuiltin(f"Dialog.Close({dialog_id},true)")
+        monitor = xbmc.Monitor()
+        while (home.getProperty(_WATCHED_REFRESH_INSTANCE) == instance
+               and time.monotonic() < confirmed["expires"] and not monitor.waitForAbort(0.05)):
+            pass
+    finally:
+        home.clearProperty(_WATCHED_REFRESH_INSTANCE)
+        window.clearProperty(_WATCHED_READBACK)
 
 
 def _mark_watched_menu(*, episode, video_id):
@@ -2233,6 +2267,7 @@ def handle_mark_watched(params):
     message = 30223
     if _account_progress_enabled():
         listing = _watched_listing_key(xbmc.getInfoLabel("Container.FolderPath"))
+        instance = xbmc.getInfoLabel(f"Container.Property({_WATCHED_LIST_INSTANCE})")
         window_id = xbmcgui.getCurrentWindowId()
         session = _session_file_identity()
         progress_sync = _account_progress_sync()
@@ -2251,16 +2286,18 @@ def handle_mark_watched(params):
                 if state == "synchronized":
                     confirmed = progress_sync.prepare_playback(video_id)
                     if _account_watched(confirmed, duration):
-                        if (listing and params.get("origin", listing) == listing
+                        if (listing and instance and params.get("origin", listing) == listing
                                 and session and session == _session_file_identity()
                                 and progress_sync.is_active()
                                 and window_id == xbmcgui.getCurrentWindowId()
                                 and listing == _watched_listing_key(xbmc.getInfoLabel("Container.FolderPath"))):
-                            xbmcgui.Window(window_id).setProperty(_WATCHED_READBACK, json.dumps({
-                                "listing": listing, "session": session, "id": video_id, "episode": episode,
-                                "progress": confirmed, "expires": time.monotonic() + 15,
-                            }))
-                            xbmc.executebuiltin("Container.Refresh")
+                            # Keep the transient GUI confirmation slot single-writer.
+                            with progress_operation(_PROGRESS_SYNC_FILE + ".watched-refresh") as acquired:
+                                if acquired:
+                                    _refresh_watched_listing(window_id, instance, {
+                                        "listing": listing, "session": session, "id": video_id, "episode": episode,
+                                        "progress": confirmed, "expires": time.monotonic() + 15,
+                                    })
                         return True
                     message = 30230
                 else:

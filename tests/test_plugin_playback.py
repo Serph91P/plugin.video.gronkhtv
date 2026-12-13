@@ -86,6 +86,7 @@ def plugin(monkeypatch, tmp_path):
     xbmcplugin = types.ModuleType("xbmcplugin")
     xbmcplugin.SORT_METHOD_NONE = 0
     xbmcplugin.SORT_METHOD_DATEADDED = 1
+    setattr(xbmcplugin, "setProperty", lambda handle, key, value: None)
 
     xbmcvfs = types.ModuleType("xbmcvfs")
     xbmcvfs.translatePath = lambda path: str(tmp_path / path.rsplit("/", 1)[-1])

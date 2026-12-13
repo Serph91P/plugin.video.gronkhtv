@@ -546,16 +546,13 @@ def test_videothek_rows_offer_account_action_and_refresh_to_authoritative_checkm
     monkeypatch.setattr(plugin.xbmc, 'getInfoLabel', lambda label: '21.2' if label == 'System.BuildVersion'
                         else plugin._URL + f'?action={route}')
     monkeypatch.setattr(plugin.xbmcgui, 'getCurrentWindowId', lambda: 10025, raising=False)
-    monkeypatch.setattr(plugin.xbmcgui, 'Window', lambda _: types.SimpleNamespace(setProperty=lambda *_: None),
-                        raising=False)
     monkeypatch.setattr(plugin, '_session_file_identity', lambda: (1, 2, 3, 4))
 
-    def refresh(command):
-        assert command == 'Container.Refresh'
+    def refresh(window_id, instance, confirmed):
         kodi.items.clear()
         plugin.router(f'action={route}')
 
-    monkeypatch.setattr(plugin.xbmc, 'executebuiltin', refresh, raising=False)
+    monkeypatch.setattr(plugin, '_refresh_watched_listing', refresh)
     plugin.router(f'action={route}')
     item = kodi.items[0][1]
     assert item.playcount == 0 and item.resume == (75, 300)

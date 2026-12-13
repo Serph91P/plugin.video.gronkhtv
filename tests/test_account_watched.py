@@ -118,31 +118,46 @@ def action(plugin, monkeypatch, tmp_path):
     store = SyncStore(tmp_path / "uploads.sqlite3")
     sync = ProgressSync(store, api, "synthetic-account")
     refreshed = []
+    monkeypatch.setattr(plugin, "_PROGRESS_SYNC_FILE", str(store.path))
     monkeypatch.setattr(plugin, "_account_progress_enabled", lambda: True)
     monkeypatch.setattr(plugin, "_account_progress_sync", lambda: sync)
     monkeypatch.setattr(plugin, "get_video_info", lambda ep: {"id": VIDEO, "source_length": 300})
     monkeypatch.setattr(plugin, "mark_watched", lambda *a: pytest.fail("private watched state mutated"))
     monkeypatch.setattr(plugin, "remove_record", lambda *a: pytest.fail("private resume state mutated"))
-    monkeypatch.setattr(plugin.xbmc, "executebuiltin", lambda command: refreshed.append(command), raising=False)
     folder = plugin._URL + "?action=listing&category=Archive"
     monkeypatch.setattr(plugin.sys, "argv", [plugin._URL, "1", "?" + folder.split("?", 1)[1]])
-    monkeypatch.setattr(plugin.xbmc, "getInfoLabel", lambda label: folder, raising=False)
+    monkeypatch.setattr(plugin.xbmc, "getInfoLabel", lambda label: folder if label == "Container.FolderPath" else "origin")
     monkeypatch.setattr(plugin.xbmcgui, "getCurrentWindowId", lambda: 10025, raising=False)
+    monkeypatch.setattr(plugin.xbmcgui, "getCurrentWindowDialogId", lambda: 13001, raising=False)
     monkeypatch.setattr(plugin, "_session_file_identity", lambda: (1, 2, 3, 4))
-    props = {}
-    window = types.SimpleNamespace(getProperty=lambda key: props.get(key, ""), setProperty=props.__setitem__,
-                                   clearProperty=lambda key: props.pop(key, None))
-    monkeypatch.setattr(plugin.xbmcgui, "Window", lambda window_id: window, raising=False)
+    def window():
+        props = {}
+        return types.SimpleNamespace(getProperty=lambda key: props.get(key, ""), setProperty=props.__setitem__,
+                                     clearProperty=lambda key: props.pop(key, None))
+    windows = {key: window() for key in (10000, 10025, 13001)}
+    monkeypatch.setattr(plugin.xbmcgui, "Window", windows.__getitem__, raising=False)
+    dialog = windows[13001]
+    dialog.show = dialog.close = lambda: None
+    monkeypatch.setattr(plugin.xbmcgui, "WindowXMLDialog", lambda *_: dialog, raising=False)
+    monkeypatch.setattr(plugin.xbmc, "Monitor", lambda: None)  # Unit fake completes GUI dispatch inline.
+
+    def dispatch(command):
+        assert command == "Dialog.Close(13001,true)"
+        refreshed.append(command)
+        windows[10000].clearProperty(plugin._WATCHED_REFRESH_INSTANCE)
+
+    monkeypatch.setattr(plugin.xbmc, "executebuiltin", dispatch)
     return plugin, api, store, sync, refreshed
 
 
 @pytest.mark.parametrize("uuid_only", [True, False])
-@pytest.mark.parametrize("context", ["same", "changed-list", "changed-cookie", "other-window", "stale-origin", "switched-during-read"])
-def test_only_origin_list_uses_confirmation_once_when_reread_unavailable(action, monkeypatch, uuid_only, context):
+@pytest.mark.parametrize("context", ["same", "changed-list", "other-window", "stale-origin", "switched-during-read",
+                                     "switched-at-dispatch", "switched-while-rendering"])
+def test_only_origin_list_uses_confirmation_during_dispatch(action, monkeypatch, uuid_only, context):
     plugin, remote, _, _, refreshed = action
     folder = plugin._URL + ("?action=videothek_videos" if uuid_only else "?action=list_game_videos&game_id=demo")
     active = [folder, 10025, (1, 2, 3, 4)]
-    monkeypatch.setattr(plugin.xbmc, "getInfoLabel", lambda label: active[0])
+    monkeypatch.setattr(plugin.xbmc, "getInfoLabel", lambda label: active[0] if label == "Container.FolderPath" else "origin")
     monkeypatch.setattr(plugin.xbmcgui, "getCurrentWindowId", lambda: active[1])
     monkeypatch.setattr(plugin, "_session_file_identity", lambda: active[2])
     monkeypatch.setattr(plugin.sys, "argv", [plugin._URL, "1", "?" + folder.split("?", 1)[1]])
@@ -159,19 +174,34 @@ def test_only_origin_list_uses_confirmation_once_when_reread_unavailable(action,
         return read(video_id)
 
     remote.read = confirm
+    row = {"id": VIDEO, "episode": 1105, "video_length": 300}
+    projected = []
+
+    dispatch = plugin.xbmc.executebuiltin
+
+    def render(command):
+        if context == "switched-while-rendering":
+            active[2] = (5, 6, 7, 8)
+        remote.read = lambda video_id: RemoteProgress("unavailable", None)
+        projected.append(plugin._listing_account_progress([row], uuid_only=uuid_only))
+        dispatch(command)
+
+    monkeypatch.setattr(plugin.xbmc, "executebuiltin", render)
+    if context == "switched-at-dispatch":
+        dialog = plugin.xbmcgui.WindowXMLDialog()
+        dialog.show = lambda: active.__setitem__(2, (5, 6, 7, 8))
+        monkeypatch.setattr(plugin.xbmcgui, "WindowXMLDialog", lambda *_: dialog)
     params = {"id": VIDEO} if uuid_only else {"episode": "1105"}
     if context == "stale-origin":
         params["origin"] = "no-longer-visible"
     assert plugin.handle_mark_watched(params) is True
-    if context == "changed-cookie":
-        active[2] = (5, 6, 7, 8)
-    assert refreshed == (["Container.Refresh"] if context in ("same", "changed-cookie") else [])
-    remote.read = lambda video_id: RemoteProgress("unavailable", None)
-    row = {"id": VIDEO, "episode": 1105, "video_length": 300}
-    result = plugin._listing_account_progress([row], uuid_only=uuid_only)
-    assert bool(result) is (context == "same")
-    if result:
+    assert refreshed == (["Dialog.Close(13001,true)"] if context in ("same", "switched-while-rendering") else [])
+    if context == "same":
+        [result] = projected
         assert plugin._account_watched(result[VIDEO if uuid_only else 1105], 300)
+    elif context == "switched-while-rendering":
+        assert projected == [{}]
+    remote.read = lambda video_id: RemoteProgress("unavailable", None)
     assert plugin._listing_account_progress([row], uuid_only=uuid_only) == {}
 
 
@@ -182,7 +212,29 @@ def test_manual_mark_posts_end_then_reads_back_and_refreshes_without_private_sta
     assert api.writes == [(VIDEO, 300)]
     assert api.reads == [VIDEO]
     assert store.pending("synthetic-account", VIDEO) is None
-    assert refreshed == ["Container.Refresh"]
+    assert refreshed == ["Dialog.Close(13001,true)"]
+
+
+def test_background_directory_cannot_consume_visible_refresh_confirmation(action, monkeypatch):
+    plugin, remote, _, _, _ = action
+    read = remote.read
+    dispatch = plugin.xbmc.executebuiltin
+    during_dispatch = []
+    row = {"id": VIDEO, "episode": 1105, "video_length": 300}
+
+    def competing_reads(command):
+        remote.read = lambda video_id: RemoteProgress("unavailable", None)
+        for _ in range(2):  # Background request first, visible directory second.
+            during_dispatch.append(plugin._listing_account_progress([row]))
+        remote.read = read
+        dispatch(command)
+
+    monkeypatch.setattr(plugin.xbmc, "executebuiltin", competing_reads)
+    assert plugin.handle_mark_watched({"episode": "1105"}) is True
+    assert len(during_dispatch) == 2
+    assert all(plugin._account_watched(result.get(1105, {}), 300) for result in during_dispatch)
+    remote.read = lambda video_id: RemoteProgress("unavailable", None)
+    assert plugin._listing_account_progress([row]) == {}
 
 
 def test_failed_manual_mark_is_queued_but_cannot_claim_watched(action):
@@ -253,7 +305,7 @@ def test_uuid_mark_uses_bound_progress_and_only_reports_confirmed_readback(actio
     result = plugin.handle_mark_watched({"id": VIDEO})
     assert result is (case == "ok")
     assert remote.writes == ([(VIDEO, 300)] if case in ("ok", "pending", "unconfirmed") else [])
-    assert refreshed == (["Container.Refresh"] if case == "ok" else [])
+    assert refreshed == (["Dialog.Close(13001,true)"] if case == "ok" else [])
     assert bool(store.pending_uploads("synthetic-account")) is (case == "pending")
     if case == "ok":
         assert remote.reads == [VIDEO]
