@@ -1,5 +1,5 @@
 import sys
-from urllib.parse import urlencode, parse_qsl, quote_plus
+from urllib.parse import urlencode, parse_qsl, quote_plus, urlsplit
 import xbmc
 import xbmcaddon
 import xbmcgui
@@ -217,32 +217,18 @@ def is_favorite(episode):
 
 
 # ============== Spiele-Sammlung ==============
-@lru_cache(maxsize=1)
-def get_all_games():
-    """Sammelt alle Spiele aus v3 Kategorien"""
-    try:
-        games = {}
-        for category in search_categories():
-            slug = category.get("slug")
-            if not slug:
-                continue
-            games[slug] = {
-                "id": slug,
-                "title": category.get("title", ""),
-                "thumbnail": _category_thumbnail(category),
-                "videos_count": category.get("videos_count", 0),
-            }
-        return games
-    except Exception as e:
-        xbmc.log(f"[Gronkh.tv] Error fetching games: {str(e)}", xbmc.LOGERROR)
-        return {}
+def _archive_game_page(page):
+    categories = search_categories(page=page)
+    return {category["slug"]: category for category in categories
+            if isinstance(category["slug"], str) and category["slug"] and category["title"]
+            and category["videos_count"] > 0}, categories.has_more
 
 
 def _category_thumbnail(category):
     urls = category.get("urls") or {}
     boxarts = urls.get("boxarts") or {}
     if isinstance(boxarts, dict):
-        return boxarts.get("url") or boxarts.get("thumbnail") or ""
+        return boxarts.get("url") or boxarts.get("thumbnail") or urls.get("cover") or ""
     if isinstance(boxarts, str):
         return boxarts
     return ""
@@ -250,6 +236,56 @@ def _category_thumbnail(category):
 
 def get_url(**kwargs):
     return "{}?{}".format(_URL, urlencode(kwargs))
+
+
+def _saved_playlist_params(target):
+    if not isinstance(target, str) or not target.startswith(_URL + "?") or "#" in target:
+        return None
+    try:
+        pairs = parse_qsl(urlsplit(target).query, keep_blank_values=True, strict_parsing=True)
+    except ValueError:
+        return None
+    params = dict(pairs)
+    action = params.pop("action", None)
+    id_keys = {
+        "videothek_seasons": ("series",),
+        "videothek_playlist_videos": ("playlist",),
+        "videothek_videos": ("series", "season"),
+    }.get(action)
+    if id_keys is None or len(params) + 1 != len(pairs):
+        return None
+    page = params.pop("page", "1")
+    if (set(params) != set(id_keys) or not page.isascii() or not page.isdecimal()
+            or page.startswith("0")):
+        return None
+    ids = {key: _optional_uuid(params[key]) for key in id_keys}
+    if not all(ids.values()):
+        return None
+    return dict(action=action, **ids, **({"page": page} if page != "1" else {}))
+
+
+def _list_kodi_playlist_favorites():
+    try:
+        response = json.loads(xbmc.executeJSONRPC(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "Favourites.GetFavourites",
+            "params": {"type": "window", "properties": ["windowparameter"]},
+        })))
+        favorites = response["result"].get("favourites", [])
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+    seen = set()
+    for favorite in favorites if isinstance(favorites, list) else ():
+        if not isinstance(favorite, dict) or favorite.get("type") != "window":
+            continue
+        params = _saved_playlist_params(favorite.get("windowparameter"))
+        title = favorite.get("title")
+        if not params or not isinstance(title, str) or not title:
+            continue
+        url = get_url(**params)
+        if url not in seen:
+            _videothek_folder(title, **params)
+            seen.add(url)
+    return bool(seen)
 
 
 def get_categories():
@@ -548,7 +584,7 @@ def _page_from_offset(offset):
 def get_videos(category, offset=0, search_str="", game_id=None):
     videos = []
     if game_id:  # Videos für ein bestimmtes Spiel
-        videos = category_videos(game_id, page=_page_from_offset(offset))
+        return category_videos(game_id, page=_page_from_offset(offset)), ""
     elif category == _CATEGORIES[0]:  # Neuste Streams
         videos = discovery("newest")
     elif category == _CATEGORIES[1]:  # Meist gesehen
@@ -565,11 +601,9 @@ def get_videos(category, offset=0, search_str="", game_id=None):
             if search_query == "":
                 return videos, ""
             xbmcgui.Dialog().ok(_plugin, _addon.getLocalizedString(30101))
-            search_query = (
-                search_str
-                if search_str != ""
-                else xbmcgui.Dialog().input("Suche", type=xbmcgui.INPUT_ALPHANUM)
-            )
+            if search_str:
+                return videos, ""
+            search_query = xbmcgui.Dialog().input("Suche", type=xbmcgui.INPUT_ALPHANUM)
         videos = search_videos(query=search_query, page=_page_from_offset(offset))
     elif category == _CATEGORIES[6]:  # Favoriten
         videos = get_favorites()
@@ -597,12 +631,17 @@ def _stream_archive(_params):
 
 
 
-def list_games():
+def list_games(offset=0):
     """Zeigt alle verfügbaren Spiele an"""
     xbmcplugin.setPluginCategory(_HANDLE, "Nach Spielen")
     xbmcplugin.setContent(_HANDLE, "videos")
 
-    games = get_all_games()
+    try:
+        games, has_more = _archive_game_page(_page_from_offset(offset))
+    except (RuntimeError, ValueError, HTTPException, SessionError):
+        _videothek_notice(30309)
+        xbmcplugin.endOfDirectory(_HANDLE, succeeded=False, cacheToDisc=False)
+        return
 
     # Nach Anzahl der Videos sortieren
     sorted_games = sorted(
@@ -613,12 +652,13 @@ def list_games():
         video_count = game.get("videos_count", 0)
         list_item = xbmcgui.ListItem(label=f"{game['title']} ({video_count} Streams)")
 
-        if game.get("thumbnail"):
+        thumbnail = _category_thumbnail(game)
+        if thumbnail:
             list_item.setArt(
                 {
-                    "thumb": game["thumbnail"],
-                    "poster": game["thumbnail"],
-                    "icon": game["thumbnail"],
+                    "thumb": thumbnail,
+                    "poster": thumbnail,
+                    "icon": thumbnail,
                 }
             )
 
@@ -628,10 +668,12 @@ def list_games():
         tag.setMediaType("video")
 
         url = get_url(
-            action="list_game_videos", game_id=game["id"], game_title=game["title"]
+            action="list_game_videos", game_id=game["slug"], game_title=game["title"]
         )
         xbmcplugin.addDirectoryItem(_HANDLE, url, list_item, True)
 
+    if has_more:
+        add_more_item(_CATEGORIES[4], offset)
     xbmcplugin.addSortMethod(_HANDLE, xbmcplugin.SORT_METHOD_NONE)
     xbmcplugin.endOfDirectory(_HANDLE)
 
@@ -811,20 +853,27 @@ def list_videos(category, offset=0, search_str="", game_id=None):
     xbmcplugin.setPluginCategory(_HANDLE, category)
     xbmcplugin.setContent(_HANDLE, "videos")
 
-    if category == _CATEGORIES[7]:  # Konto
+    if not game_id and category == _CATEGORIES[7]:  # Konto
         list_account()
         return
 
     # Spezialfall: Spiele-Kategorie zeigt Spiele-Liste
-    if category == _CATEGORIES[4]:  # "Nach Spielen"
-        list_games()
+    if not game_id and category == _CATEGORIES[4]:  # "Nach Spielen"
+        list_games(offset)
         return
 
-    if category == _CATEGORIES[5]:  # Live-Streams
+    if not game_id and category == _CATEGORIES[5]:  # Live-Streams
         list_live_streams()
         return
 
-    videos, query = get_videos(category, offset, search_str, game_id)
+    try:
+        videos, query = get_videos(category, offset, search_str, game_id)
+    except (RuntimeError, ValueError, HTTPException, SessionError):
+        _videothek_notice(30309)
+        xbmcplugin.endOfDirectory(_HANDLE, succeeded=False, cacheToDisc=False)
+        return
+    favorites_view = not game_id and category == _CATEGORIES[6]
+    has_playlist_favorites = favorites_view and _list_kodi_playlist_favorites()
     account_progress = _listing_account_progress(videos)
     account_mode = _account_progress_enabled()
 
@@ -895,10 +944,7 @@ def list_videos(category, offset=0, search_str="", game_id=None):
             )
 
         if account_mode and not watched:
-            cm.append((
-                _addon.getLocalizedString(30227),
-                f"RunPlugin(plugin://plugin.video.gronkhtv/?action=mark_watched&episode={ep})",
-            ))
+            cm.append(_mark_watched_menu(episode=ep, video_id=video.get("id")))
 
         if account_mode and ((remote.get("offset") or 0) > 0 or watched):
             cm.append((
@@ -988,6 +1034,8 @@ def list_videos(category, offset=0, search_str="", game_id=None):
         tag.setFirstAired(video.get("created_at", ""))
         tag.setPlot(plot)
         tag.setPlaycount(1 if watched or (not account_mode and resume_point > 0) else 0)
+        if account_mode:
+            list_item.setProperty("OverrideInfotag", "true")
 
         # Resume-Fortschritt setzen für Fortschrittsbalken
         if resume_point > 0:
@@ -998,7 +1046,10 @@ def list_videos(category, offset=0, search_str="", game_id=None):
         xbmcplugin.addDirectoryItem(_HANDLE, url, list_item, False)
 
     has_more = getattr(videos, "has_more", None)
-    if category == _CATEGORIES[2] and (
+    if game_id:
+        if has_more or (has_more is None and len(videos) == _SEARCH_PAGE_SIZE):
+            add_more_game_item(game_id, category, offset)
+    elif category == _CATEGORIES[2] and (
         has_more or (has_more is None and len(videos) == _SEARCH_PAGE_SIZE and videos[-1]["episode"] != 1)
     ):
         add_more_item(category, offset)
@@ -1007,9 +1058,7 @@ def list_videos(category, offset=0, search_str="", game_id=None):
             add_more_item(category, offset, query)
         if videos or not has_more:
             handle_search_results(videos, query)
-    elif game_id and (has_more or (has_more is None and len(videos) == _SEARCH_PAGE_SIZE)):
-        add_more_game_item(game_id, category, offset)
-    elif category == _CATEGORIES[6] and not videos:
+    elif favorites_view and not (videos or has_playlist_favorites):
         # Leere Favoriten-Liste
         list_item = xbmcgui.ListItem(label="Noch keine Favoriten")
         tag = list_item.getVideoInfoTag()
@@ -1019,7 +1068,7 @@ def list_videos(category, offset=0, search_str="", game_id=None):
         xbmcplugin.addDirectoryItem(_HANDLE, "", list_item, False)
 
     xbmcplugin.addSortMethod(_HANDLE, xbmcplugin.SORT_METHOD_NONE)
-    if account_mode:
+    if account_mode or favorites_view:
         xbmcplugin.endOfDirectory(_HANDLE, cacheToDisc=False)
     else:
         xbmcplugin.endOfDirectory(_HANDLE)
@@ -1583,7 +1632,7 @@ def _videothek_directory(params):
         else:
             _list_videothek_videos(params)
         succeeded = True
-    except (SessionError, RuntimeError, ValueError):
+    except (SessionError, RuntimeError, ValueError, HTTPException):
         _videothek_notice(30309)
     finally:
         xbmcplugin.addSortMethod(_HANDLE, xbmcplugin.SORT_METHOD_NONE)
@@ -1592,7 +1641,8 @@ def _videothek_directory(params):
 
 def _videothek_more(params, page):
     if page is not None:
-        _videothek_folder(_addon.getLocalizedString(30307), **dict(params, page=page))
+        next_params = page if isinstance(page, dict) else {"page": page}
+        _videothek_folder(_addon.getLocalizedString(30307), **{**params, **next_params})
 
 
 def _videothek_search(_params):
@@ -1615,7 +1665,7 @@ def _list_videothek_videos(params):
     if playlist:
         rows, more = catalog_playlist_videos(playlist, params.get("page", 1))
     else:
-        rows, more = catalog_videos(**{key: params[key] for key in ("page", "query", "tag", "order", "series", "season")
+        rows, more = catalog_videos(**{key: params[key] for key in ("page", "query", "tag", "order", "series", "season", "cursor")
                                        if key in params})
     series, season = _optional_uuid(params.get("series")), _optional_uuid(params.get("season"))
     progress = _listing_account_progress(rows, uuid_only=True) if rows else {}
@@ -1671,6 +1721,8 @@ def _list_videothek_videos(params):
         details = (get_url(action="show_details", episode=episode) if episode is not None
                    else get_url(action="videothek_details", id=video_id))
         context = [(details_label(), f"RunPlugin({details})")]
+        if account_mode and not _account_watched(remote or {}, duration):
+            context.append(_mark_watched_menu(episode=episode, video_id=video_id))
         jump_context = playback_context
         if not jump_context and video["series_id"]:
             try:
@@ -1861,11 +1913,7 @@ def _videothek_play(params):
 
 def handle_listing(params):
     category = params.get("category", "")
-    # Spezialfall für Spiele-Kategorie
-    if category == _CATEGORIES[4]:  # "Nach Spielen"
-        list_games()
-    else:
-        list_videos(category, params.get("offset", "0"), params.get("search_str", ""))
+    list_videos(category, params.get("offset", "0"), params.get("search_str", ""))
 
 
 def handle_play(params):
@@ -2106,21 +2154,34 @@ def handle_play_resume(params):
     return False
 
 
+def _mark_watched_menu(*, episode, video_id):
+    params = {"episode": episode} if episode is not None else {}
+    if _optional_uuid(video_id):
+        params["id"] = video_id
+    return _addon.getLocalizedString(30227), f"RunPlugin({get_url(action='mark_watched', **params)})"
+
+
 def handle_mark_watched(params):
     """Explicit account command; never replace it with a private Kodi marker."""
-    episode = _positive_int(params.get("episode"), "episode")
     message = 30223
     if _account_progress_enabled():
         progress_sync = _account_progress_sync()
         if progress_sync is not None:
             try:
-                info = get_video_info(episode)
-                if not isinstance(info, dict):
-                    raise ValueError("Video metadata unavailable")
+                expected_id = _optional_uuid(params.get("id"))
+                if "id" in params and not expected_id:
+                    raise ValueError("Invalid video identity")
+                if "episode" in params:
+                    info = get_video_info(_positive_int(params["episode"], "episode"))
+                else:
+                    info = catalog_video_by_id(expected_id)
+                video_id = _optional_uuid(info.get("id")) if isinstance(info, dict) else None
+                if not video_id or (expected_id and video_id != expected_id):
+                    raise ValueError("Video identity unavailable")
                 duration = _non_negative_finite(info.get("source_length"), "duration")
-                state = progress_sync.mark_watched(info["id"], duration)
+                state = progress_sync.mark_watched(video_id, duration)
                 if state == "synchronized":
-                    confirmed = _account_watched(progress_sync.prepare_playback(info["id"]), duration)
+                    confirmed = _account_watched(progress_sync.prepare_playback(video_id), duration)
                     xbmc.executebuiltin("Container.Refresh")
                     if confirmed:
                         return True

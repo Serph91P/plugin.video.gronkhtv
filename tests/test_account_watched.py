@@ -49,7 +49,7 @@ def test_checkmark_from_server_flag_or_user_approved_95_percent(plugin, monkeypa
 
 def test_unseen_account_item_offers_explicit_mark_action_without_writing(plugin, monkeypatch):
     item, _ = render(plugin, monkeypatch, 75)
-    assert ("30227", "RunPlugin(plugin://plugin.video.gronkhtv/?action=mark_watched&episode=1105)") in item.context_menu
+    assert ("30227", f"RunPlugin(plugin://plugin.video.gronkhtv/?action=mark_watched&episode=1105&id={VIDEO})") in item.context_menu
 
 
 def test_account_read_failure_is_labeled_unknown_not_claimed_unwatched(plugin, monkeypatch):
@@ -180,6 +180,40 @@ def test_manual_mark_is_routed_as_an_explicit_action(plugin, monkeypatch):
     monkeypatch.setattr(plugin, "handle_mark_watched", lambda params: calls.append(params), raising=False)
     plugin.router("action=mark_watched&episode=1105")
     assert calls == [{"action": "mark_watched", "episode": "1105"}]
+
+
+@pytest.mark.parametrize("case", ["ok", "wrong-id", "no-duration", "bool-duration", "no-session", "pending", "unconfirmed"])
+def test_uuid_mark_uses_bound_progress_and_only_reports_confirmed_readback(action, monkeypatch, case):
+    plugin, remote, store, _, refreshed = action
+    import gronkhtv_api as api
+
+    def metadata(path):
+        assert path == f"/videos/{VIDEO}"
+        return {"data": {
+            "id": "00000000-0000-0000-0000-000000000001" if case == "wrong-id" else VIDEO,
+            "meta": {"type": "letsplay", "duration": {"no-duration": None, "bool-duration": True}.get(case, 300)},
+        }}
+
+    monkeypatch.setattr(api, "get_json", metadata)
+    if case == "no-session":
+        monkeypatch.setattr(plugin, "_account_progress_sync", lambda: None)
+    if case == "pending":
+        remote.error = RuntimeError("synthetic offline")
+    if case == "unconfirmed":
+        remote.read = lambda video_id: RemoteProgress("valid", 75)
+    result = plugin.handle_mark_watched({"id": VIDEO})
+    assert result is (case == "ok")
+    assert remote.writes == ([(VIDEO, 300)] if case in ("ok", "pending", "unconfirmed") else [])
+    assert refreshed == (["Container.Refresh"] if case in ("ok", "unconfirmed") else [])
+    assert bool(store.pending_uploads("synthetic-account")) is (case == "pending")
+    if case == "ok":
+        assert remote.reads == [VIDEO]
+
+
+def test_archive_action_rejects_mismatched_uuid_when_episode_looks_valid(action):
+    plugin, remote, _, _, refreshed = action
+    assert plugin.handle_mark_watched({"episode": "1105", "id": "00000000-0000-0000-0000-000000000001"}) is False
+    assert remote.writes == refreshed == []
 
 
 @pytest.mark.parametrize("offset,marked", [(300, False), (75, True)])

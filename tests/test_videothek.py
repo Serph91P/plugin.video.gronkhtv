@@ -7,6 +7,7 @@ from pathlib import Path
 from socket import socket
 from typing import cast
 from urllib.parse import parse_qs, parse_qsl, urlsplit
+from uuid import UUID
 
 import pytest
 
@@ -35,6 +36,22 @@ def page(rows, current, last):
     return {'data': rows, 'meta': {'current_page': current, 'last_page': last}}
 
 
+def series_row(series, title, category=None):
+    return dict(playlist(series, seasonal=True, official=True), title=title, category=category,
+                meta={'season_count': 1})
+
+
+def test_series_excludes_flat_private_community_and_empty_season_lists(monkeypatch):
+    rows = [playlist(A, official=True), playlist(B, seasonal=True),
+            dict(series_row(SERIES, 'Private'), access_type=1),
+            dict(series_row(SERIES, 'Empty'), meta={'season_count': 0})]
+    responses = {1: page(rows, 1, 2), 2: page([series_row(SERIES, 'Actual series')], 2, 2)}
+    monkeypatch.setattr(api, 'get_json', lambda path: responses[int(path.split('=')[-1])])
+    assert api.catalog_series(1) == ([], 2)
+    assert [row['title'] for row in api.catalog_series(2)[0]] == ['Actual series']
+    assert set(api.catalog_playlists(1)[0]) == {A, B, SERIES}
+
+
 def test_tag_filter_verifies_rows_and_continues_through_empty_pages(monkeypatch):
     responses = {
         1: page([video(A, tag_id=1), video(B, kind='stream')], 1, 3),
@@ -49,20 +66,91 @@ def test_tag_filter_verifies_rows_and_continues_through_empty_pages(monkeypatch)
         return responses[payload['page']]
 
     monkeypatch.setattr(api, 'post_json', post)
-    assert api.catalog_videos(page=1, tag=22, query='demo', order='views') == ([], 2)
-    assert calls == [{'page': 1, 'tags': ['22'], 'query': 'demo', 'order': 'views', 'dir': 'desc'}]
-    rows, more = api.catalog_videos(page=2, tag=22)
+    rows, more = api.catalog_videos(page=1, tag=22, query='demo', order='views')
     assert [row['id'] for row in rows] == [A, B]
-    assert more == 3
+    assert more is None
+    assert calls == [{'page': n, 'tags': ['22'], 'query': 'demo', 'order': 'views', 'dir': 'desc'}
+                     for n in (1, 2, 3)]
     assert api.catalog_videos(page=3, tag=22) == ([], None)
+
+
+@pytest.mark.parametrize('route', ['', '&query=demo', '&order=views', '&tag=22'])
+def test_catalog_navigation_preserves_rest_and_skips_duplicate_across_pages(plugin, kodi, monkeypatch, route):
+    ids = [str(UUID(int=n)) for n in range(1, 25)]
+    raw = [[video(B, kind='stream')], [video(i) for i in ids[:19]],
+           [video(i) for i in (ids[18], *ids[19:22])],
+           [video(i) for i in (ids[0], ids[22], ids[23])]]
+    calls = []
+
+    def post(path, payload):
+        assert path == '/videos/search'
+        calls.append(payload.copy())
+        n = payload['page']
+        return page(raw[n-1], n, len(raw))
+
+    monkeypatch.setattr(api, 'post_json', post)
+    plugin.router('action=videothek_videos' + route)
+    assert [item.label for _, item, folder in kodi.items if not folder] == ids[:20]
+    next_link, _, is_folder = kodi.items[-1]
+    assert is_folder and parse_qs(urlsplit(next_link).query)['page'] == ['3']
+    kodi.items.clear()
+    plugin.router(urlsplit(next_link).query)
+    assert [item.label for _, item, folder in kodi.items if not folder] == ids[20:]
+    assert not any(folder for _, _, folder in kodi.items)
+    assert [p['page'] for p in calls] == [1, 2, 3, 3, 4]
+    assert all(dict(p, page=1) == calls[0] for p in calls)
+
+
+def test_filtered_fetch_is_bounded_and_retry_reopens_the_same_page(monkeypatch):
+    calls = []
+    failed = True
+
+    def post(_path, payload):
+        n = payload['page']
+        calls.append(n)
+        if n == 7 and failed:
+            raise RuntimeError('transient')
+        rows = [video(A)] if n == 8 else [video(B, kind='stream')]
+        return page(rows, n, 8)
+
+    monkeypatch.setattr(api, 'post_json', post)
+    rows, more = api.catalog_videos()
+    assert not rows and 1 < len(calls) < 7
+    with pytest.raises(RuntimeError, match='transient'):
+        api.catalog_videos(**more)
+    failed = False
+    rows, more = api.catalog_videos(**more)
+    assert [row['id'] for row in rows] == [A] and more is None
+
+
+def test_search_can_end_on_exactly_twenty_without_phantom_next(monkeypatch):
+    ids = [str(UUID(int=n)) for n in range(1, 21)]
+    monkeypatch.setattr(api, 'post_json', lambda _, payload: page([video(i) for i in ids], payload['page'], 1))
+    rows, more = api.catalog_videos(query='one page')
+    assert [row['id'] for row in rows] == ids and more is None
+
+
+def test_search_cursor_cannot_consume_another_query_or_sort(monkeypatch):
+    calls = []
+
+    def post(_, payload):
+        calls.append(payload)
+        return page([video(str(UUID(int=n))) for n in range(1, 22)], payload['page'], 1)
+
+    monkeypatch.setattr(api, 'post_json', post)
+    _, more = api.catalog_videos(query='one')
+    for changed in ({'query': 'two'}, {'query': 'one', 'order': 'views'}, {'query': 'one', 'tag': 22}):
+        with pytest.raises(ValueError, match='different search'):
+            api.catalog_videos(**more, **changed)
+    assert len(calls) == 1
 
 
 def test_catalog_series_game_relation_and_season_paging(monkeypatch):
     def get(path):
         return {
             '/playlists?page=1': page([
-                {'id': SERIES, 'title': 'Series', 'category': {'title': 'Game', 'meta': {'slug': '0-game'}}},
-                {'id': SERIES, 'title': 'Series duplicate'},
+                series_row(SERIES, 'Series', {'title': 'Game', 'meta': {'slug': '0-game'}}),
+                series_row(SERIES, 'Series duplicate'),
             ], 1, 1),
             f'/playlists/{SERIES}/seasons': {'data': [{'id': SEASON, 'title': 'Season'}]},
             f'/playlists/{SERIES}/seasons/{SEASON}/videos?page=2': page([video(A)], 2, 2),
@@ -174,12 +262,13 @@ def test_main_menu_and_videothek_keep_uuid_links_and_more_pages(plugin, kodi, mo
         parse_qs(urlsplit(url).query)['action'][0] for url, _, _ in kodi.items
     }
     kodi.items.clear()
-    monkeypatch.setattr(api, 'post_json', lambda path, payload: page([video(A), video(B)], 1, 2))
+    monkeypatch.setattr(api, 'post_json', lambda path, payload: page(
+        [video(A), video(B)] if payload['page'] == 1 else [], payload['page'], 6))
     plugin.router('action=videothek_videos&tag=22&query=demo&order=views')
     playable = [(parse_qs(urlsplit(url).query), item) for url, item, folder in kodi.items if not folder]
     assert [params['id'][0] for params, _ in playable] == [A, B]
     assert all(f'id={params["id"][0]}' in item.context[0][1] for params, item in playable)
-    assert any('page=2' in url and 'tag=22' in url and 'query=demo' in url and 'order=views' in url
+    assert any('page=6' in url and 'tag=22' in url and 'query=demo' in url and 'order=views' in url
                for url, _, folder in kodi.items if folder)
     assert kodi.ended[-1]['cacheToDisc'] is False
 
@@ -236,7 +325,6 @@ def test_contextless_listing_survives_truncated_jump_metadata(plugin, kodi, monk
     unrelated = video(B)
     unrelated['meta'].pop('season')
     responses = {
-        '/videos/search': page([video(A), unrelated], 1, 2),
         f'/videos/{A}': {'data': video(A)},
         f'/playlists/{SERIES}': {'data': playlist(SERIES, seasonal=True, official=True)},
         f'/playlists/{SERIES}/seasons': {'data': [video(A)['meta']['season']]},
@@ -246,7 +334,12 @@ def test_contextless_listing_survives_truncated_jump_metadata(plugin, kodi, monk
     def open_response(request, timeout):
         path = urlsplit(request.full_url).path.removeprefix('/v3')
         requested.append(path)
-        body = json.dumps(responses[path]).encode('utf-8')
+        if path == '/videos/search':
+            number = json.loads(request.data)['page']
+            result = page([video(A), unrelated] if number == 1 else [], number, 6)
+        else:
+            result = responses[path]
+        body = json.dumps(result).encode('utf-8')
         headers = f'HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n'.encode('ascii')
         wire = BytesIO(headers + (body[:8] if path == failed_path else body))
         response = HTTPResponse(cast(socket, types.SimpleNamespace(makefile=lambda *_: wire)))
@@ -266,7 +359,9 @@ def test_contextless_listing_survives_truncated_jump_metadata(plugin, kodi, monk
     assert not first_folder and not second_folder and next_folder
     assert dict(parse_qsl(urlsplit(first_url).query)) == {'action': 'videothek_play', 'id': A}
     assert dict(parse_qsl(urlsplit(second_url).query)) == {'action': 'videothek_play', 'id': B}
-    assert dict(parse_qsl(urlsplit(next_url).query)) == dict(parse_qsl('action=videothek_videos&page=2' + query))
+    next_params = dict(parse_qsl(urlsplit(next_url).query))
+    assert next_params.pop('cursor')
+    assert next_params == dict(parse_qsl('action=videothek_videos&page=6' + query))
     assert len(first.context) == 1 and first.context[0][1].startswith('RunPlugin(')
 
 
@@ -293,6 +388,84 @@ def test_flat_public_playlist_opens_videos_with_entry_context_and_legacy_link(pl
         assert second == {'action': 'play', 'video': '1135', 'id': B, 'playlist': SERIES_B, 'entry': SEASON_B}
         assert more == {'action': 'videothek_playlist_videos', 'playlist': SERIES_B, 'page': '2'}
         assert [label for label, _ in kodi.items[0][1].context[1:]] == ['30319']
+
+
+def test_favorites_project_only_kodi_playlist_folders_alongside_old_videos(plugin, kodi, monkeypatch):
+    base = 'plugin://plugin.video.gronkhtv/'
+    series_url = f'{base}?action=videothek_seasons&series={SERIES}'
+    flat_url = f'{base}?action=videothek_playlist_videos&playlist={SERIES_B}'
+    season_url = f'{base}?action=videothek_videos&series={SERIES}&season={SEASON}'
+    candidates = [
+        ('Series', series_url), ('Flat', flat_url), ('Season', season_url), ('Duplicate', series_url),
+        ('Other add-on', series_url.replace('gronkhtv', 'other')),
+        ('Playback', f'{base}?action=videothek_play&id={A}'),
+        ('Double id', f'{series_url}&series={SERIES_B}'), ('Extra arg', f'{flat_url}&evil=1'),
+        ('Concatenated', f'{series_url}),RunPlugin({flat_url}'), ('Fragment', f'{series_url}#stuff'),
+        ('Bad id', f'{base}?action=videothek_seasons&series=not-uuid'),
+    ]
+    favored = [{'type': 'window', 'title': title, 'windowparameter': uri} for title, uri in candidates]
+    favored.append({'type': 'media', 'title': 'Not a folder', 'windowparameter': series_url})
+    requests = []
+
+    def rpc(request):
+        requests.append(json.loads(request))
+        return json.dumps({'result': {'favourites': favored}})
+
+    monkeypatch.setattr(plugin.xbmc, 'executeJSONRPC', rpc, raising=False)
+    monkeypatch.setattr(plugin, 'get_favorites', lambda: [{'title': 'Old video', 'episode': 42}])
+    monkeypatch.setattr(plugin, 'get_chapters', lambda _: [])
+    plugin.router('action=listing&category=Favoriten')
+    assert [item.label for _, item, _ in kodi.items] == ['Series', 'Flat', 'Season', 'Old video']
+    assert [(url, folder) for url, _, folder in kodi.items[:3]] == [(u, True) for u in (series_url, flat_url, season_url)]
+    assert [request['method'] for request in requests] == ['Favourites.GetFavourites']
+    favored.clear()
+    kodi.items.clear()
+    plugin.router('action=listing&category=Favoriten')
+    assert [item.label for _, item, _ in kodi.items] == ['Old video']
+
+
+@pytest.mark.parametrize('flow', ['search', 'season', 'flat-uuid', 'flat-stream'])
+def test_videothek_rows_offer_account_action_and_refresh_to_authoritative_checkmark(plugin, kodi, monkeypatch, flow):
+    row = video(A, kind='stream' if flow == 'flat-stream' else 'letsplay')
+    row['meta']['duration'] = 300
+    stored = {'state': 'valid', 'offset': 75}
+    monkeypatch.setattr(plugin, '_account_progress_enabled', lambda: True)
+    monkeypatch.setattr(plugin, '_listing_account_progress', lambda rows, uuid_only: {A: stored.copy()})
+    monkeypatch.setattr(api, 'post_json', lambda *args: page([row], 1, 1))
+    flat = f'/playlists/{SERIES_B}/videos?order=position&dir=asc&page=1'
+    season = f'/playlists/{SERIES}/seasons/{SEASON}/videos?page=1'
+    monkeypatch.setattr(api, 'get_json', {
+        season: page([row], 1, 1), f'/playlists/{SERIES_B}': {'data': playlist(SERIES_B)},
+        flat: page([entry(SEASON_B, row, 1)], 1, 1), f'/videos/{A}': {'data': row},
+        '/videos/episode/1': {'data': row}, f'/playlists/{SERIES}': {'data': None},
+    }.__getitem__)
+    operations = []
+
+    def mark(video_id, offset):
+        operations.append((video_id, offset))
+        stored['offset'] = offset
+        return 'synchronized'
+
+    monkeypatch.setattr(plugin, '_account_progress_sync', lambda: types.SimpleNamespace(
+        mark_watched=mark, prepare_playback=lambda video_id: stored.copy() if video_id == A else {}))
+    route = {'search': 'videothek_videos&query=title', 'season': f'videothek_videos&series={SERIES}&season={SEASON}'
+             }.get(flow, f'videothek_playlist_videos&playlist={SERIES_B}')
+
+    def refresh(command):
+        assert command == 'Container.Refresh'
+        kodi.items.clear()
+        plugin.router(f'action={route}')
+
+    monkeypatch.setattr(plugin.xbmc, 'executebuiltin', refresh, raising=False)
+    plugin.router(f'action={route}')
+    item = kodi.items[0][1]
+    assert item.playcount == 0 and item.resume == (75, 300)
+    [command] = [command for label, command in item.context if label == '30227']
+    plugin.router(urlsplit(command.removeprefix('RunPlugin(').removesuffix(')')).query)
+    assert operations == [(A, 300)]
+    item = kodi.items[0][1]
+    assert item.playcount == 1 and item.label.endswith('[Watched]')
+    assert not any(label == '30227' for label, _ in item.context)
 
 
 def test_season_listing_links_keep_explicit_context_not_canonical_series(plugin, kodi, monkeypatch):
@@ -405,8 +578,8 @@ def test_game_picker_opens_its_series_even_without_category_videos(plugin, kodi,
     def get(path):
         return {
             '/playlists?page=1': page([
-                {'id': SERIES, 'title': 'Series', 'category': {'title': 'Game', 'meta': {'slug': '0-game'}}},
-                {'id': B, 'title': 'Other', 'category': {'title': 'Else', 'meta': {'slug': 'else'}}},
+                series_row(SERIES, 'Series', {'title': 'Game', 'meta': {'slug': '0-game'}}),
+                series_row(B, 'Other', {'title': 'Else', 'meta': {'slug': 'else'}}),
             ], 1, 1),
             f'/playlists/{SERIES}': {'data': playlist(SERIES, seasonal=True, official=True)},
             f'/playlists/{SERIES}/seasons': {'data': [{'id': SEASON, 'title': 'Season'}]},
@@ -424,13 +597,65 @@ def test_game_picker_opens_its_series_even_without_category_videos(plugin, kodi,
     assert 'action=videothek_play' in selected
 
 
+def test_archive_game_picker_uses_nested_counts_and_paginates_without_probing_each_game(plugin, kodi, monkeypatch):
+    calls = []
+
+    def post(path, payload):
+        assert path == '/categories/search'
+        n = payload.get('page', 1)
+        calls.append(n)
+        return {1: page([{'title': 'Only in chapters', 'meta': {
+                             'slug': '0-empty', 'videos_count': 0, 'chapters_count': 8}}], 1, 2),
+                2: page([{'title': 'Modern game', 'meta': {'slug': '0-modern', 'videos_count': 42},
+                          'urls': {'cover': 'https://test.invalid/cover.png'}},
+                         {'title': 'Legacy game', 'slug': '0-legacy', 'videos_count': 1}], 2, 2)}[n]
+
+    def get(path):
+        n = {'/categories/0-modern/videos?page=1': 1, '/categories/0-modern/videos?page=2': 2}[path]
+        return page([video(A)] if n == 1 else [video(B, kind='stream')], n, 2)
+
+    monkeypatch.setattr(api, 'post_json', post)
+    monkeypatch.setattr(api, 'get_json', get)
+    monkeypatch.setattr(plugin, 'get_chapters', lambda _: [])
+    plugin.router('action=listing&category=Nach+Spielen')
+    assert len(kodi.items) == 1 and kodi.items[0][2]
+    link = kodi.items.pop()[0]
+    plugin.router(urlsplit(link).query)
+    assert len(kodi.items) == 2
+    assert kodi.items[0][1].art['thumb'] == 'https://test.invalid/cover.png'
+    link = kodi.items[0][0]
+    kodi.items.clear()
+    plugin.router(urlsplit(link).query)
+    assert len(kodi.items) == 1 and kodi.items[0][2]
+    link = kodi.items.pop()[0]
+    plugin.router(urlsplit(link).query)
+    assert len(kodi.items) == 1 and not kodi.items[0][2] and 'video=1' in kodi.items[0][0]
+    assert calls == [1, 2]
+
+
+def test_archive_game_named_like_a_menu_entry_stays_in_game_context(plugin, kodi, monkeypatch):
+    calls = []
+
+    def get(path):
+        calls.append(path)
+        n = len(calls)
+        return page([video(A, kind='stream')], n, 2)
+
+    monkeypatch.setattr(api, 'get_json', get)
+    monkeypatch.setattr(plugin, 'get_chapters', lambda _: [])
+    plugin.handle_list_game_videos({'game_id': '0-game', 'game_title': plugin._CATEGORIES[3]})
+    assert len(kodi.items) == 2 and 'video=1' in kodi.items[0][0]
+    assert 'action=list_game_videos' in kodi.items[1][0]
+    assert calls == ['/categories/0-game/videos?page=1']
+
+
 def test_game_picker_reaches_series_before_and_after_the_page_where_selected(plugin, kodi, monkeypatch):
     game = {'title': 'Game', 'meta': {'slug': '0-game'}}
-    other = {'id': B, 'title': 'Other', 'category': {'title': 'Else', 'meta': {'slug': 'else'}}}
+    other = series_row(B, 'Other', {'title': 'Else', 'meta': {'slug': 'else'}})
     pages = {
-        '/playlists?page=1': page([{'id': SERIES, 'title': 'Early', 'category': game}, other], 1, 3),
+        '/playlists?page=1': page([series_row(SERIES, 'Early', game), other], 1, 3),
         '/playlists?page=2': page([other], 2, 3),
-        '/playlists?page=3': page([{'id': SERIES_B, 'title': 'Late', 'category': game}], 3, 3),
+        '/playlists?page=3': page([series_row(SERIES_B, 'Late', game)], 3, 3),
     }
     requests = []
 
@@ -498,10 +723,22 @@ def test_mixed_stream_search_keeps_next_page_after_filtering(plugin, kodi, monke
 
 
 def test_empty_filtered_page_is_not_end_of_results(plugin, kodi, monkeypatch):
-    monkeypatch.setattr(api, 'post_json', lambda path, payload: page([video(A, tag_id=1)], 1, 2))
+    monkeypatch.setattr(api, 'post_json', lambda path, payload: page([video(A, tag_id=1)], payload['page'], 6))
     plugin.router('action=videothek_videos&tag=22')
     assert len(kodi.items) == 1
-    assert 'page=2' in kodi.items[0][0] and kodi.items[0][2]
+    assert 'page=6' in kodi.items[0][0] and kodi.items[0][2]
+
+
+def test_legacy_archive_search_with_short_saved_query_does_not_repeat_the_same_input(plugin, kodi, monkeypatch):
+    warnings = []
+
+    def warn(*args):
+        warnings.append(args)
+        assert len(warnings) == 1, 'Same short search query was retried without user input'
+
+    monkeypatch.setattr(plugin.xbmcgui, 'Dialog', lambda: types.SimpleNamespace(ok=warn))
+    assert plugin.get_videos(plugin._CATEGORIES[3], search_str='x') == ([], '')
+    assert len(warnings) == 1
 
 
 @pytest.mark.parametrize('failure', [None, 'expired', 'denied', 'wrong-id', 'not-hls', 'missing-cookie'])
