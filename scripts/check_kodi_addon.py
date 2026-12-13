@@ -3,7 +3,8 @@
 import sys
 import zlib
 from functools import partial
-from xml.etree.ElementTree import ParseError
+from types import SimpleNamespace
+from xml.etree.ElementTree import ParseError, fromstring
 
 
 # https://mirrors.kodi.tv/lastupdate?mirrorlist (Princeton and XMission)
@@ -29,10 +30,20 @@ def load_repository(repository, branch, url):
     raise SystemExit(f"No usable Kodi index for {branch}")
 
 
+def parse_index(content):
+    root = fromstring(content)
+    if root.tag != "addons":
+        raise ParseError("Expected <addons> as the Kodi index root")
+    return root
+
+
 def main():
+    import kodi_addon_checker.addons.Repository as repository_module
     from kodi_addon_checker import check_addon
     from kodi_addon_checker.__main__ import main as checker_main
 
+    # Validate at the pinned loader's parse point without changing the add-on XML parser.
+    repository_module.ET = SimpleNamespace(fromstring=parse_index)
     check_addon.ROOT_URL = INDEX_URL
     check_addon.Repository = partial(load_repository, check_addon.Repository)
     return checker_main()
