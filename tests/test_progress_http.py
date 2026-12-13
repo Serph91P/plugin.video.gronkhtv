@@ -94,6 +94,7 @@ def test_two_clients_server_authority_and_durable_failed_post_over_real_http(tmp
         # the synthetic backend keeps marked_as_watched=False throughout.
         monkeypatch.setattr(plugin, "_account_progress_enabled", lambda: True)
         monkeypatch.setattr(plugin, "_account_progress_sync", lambda: first)
+        monkeypatch.setattr(plugin, "_session_file_identity", lambda: (1, 2, 3, 4))
         monkeypatch.setattr(plugin, "get_video_info", lambda ep: {"id": VIDEO, "source_length": 300})
         assert plugin.handle_mark_watched({"episode": "1105"}) is True
         assert plugin._account_watched(second.prepare_playback(VIDEO), 300) is True

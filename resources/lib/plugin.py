@@ -2272,6 +2272,15 @@ def handle_mark_watched(params):
         session = _session_file_identity()
         progress_sync = _account_progress_sync()
         if progress_sync is not None:
+            def same_session():
+                return session and session == _session_file_identity() and progress_sync.is_active()
+
+            def same_listing():
+                return (listing and instance and params.get("origin", listing) == listing
+                        and window_id == xbmcgui.getCurrentWindowId()
+                        and listing == _watched_listing_key(xbmc.getInfoLabel("Container.FolderPath"))
+                        and instance == xbmc.getInfoLabel(f"Container.Property({_WATCHED_LIST_INSTANCE})"))
+
             try:
                 expected_id = _optional_uuid(params.get("id"))
                 if "id" in params and not expected_id:
@@ -2284,16 +2293,24 @@ def handle_mark_watched(params):
                 duration = _non_negative_finite(info.get("source_length"), "duration")
                 state = progress_sync.mark_watched(video_id, duration)
                 if state == "synchronized":
-                    confirmed = progress_sync.prepare_playback(video_id)
-                    if _account_watched(confirmed, duration):
-                        if (listing and instance and params.get("origin", listing) == listing
-                                and session and session == _session_file_identity()
-                                and progress_sync.is_active()
-                                and window_id == xbmcgui.getCurrentWindowId()
-                                and listing == _watched_listing_key(xbmc.getInfoLabel("Container.FolderPath"))):
+                    # Two GETs at most (2 s socket timeout each), allowing one
+                    # short wait for a successful POST to become visible.
+                    deadline = time.monotonic() + 4.5
+                    confirmed = progress_sync.prepare_playback(video_id) if same_session() else {}
+                    monitor = None
+                    if (confirmed.get("state") in {"absent", "valid"} and not _account_watched(confirmed, duration)
+                            and time.monotonic() + 0.25 < deadline and same_session() and same_listing()):
+                        monitor = xbmc.Monitor()
+                        if (not monitor.waitForAbort(0.25) and time.monotonic() < deadline
+                                and same_session() and same_listing()):
+                            confirmed = progress_sync.prepare_playback(video_id)
+                    if (time.monotonic() < deadline and same_session()
+                            and (monitor is None or not monitor.abortRequested())
+                            and _account_watched(confirmed, duration)):
+                        if same_listing():
                             # Keep the transient GUI confirmation slot single-writer.
                             with progress_operation(_PROGRESS_SYNC_FILE + ".watched-refresh") as acquired:
-                                if acquired:
+                                if acquired and same_session() and same_listing():
                                     _refresh_watched_listing(window_id, instance, {
                                         "listing": listing, "session": session, "id": video_id, "episode": episode,
                                         "progress": confirmed, "expires": time.monotonic() + 15,

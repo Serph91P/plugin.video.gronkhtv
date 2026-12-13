@@ -8,6 +8,7 @@ import pytest
 from test_plugin_playback import plugin, RecordingListItem
 from account.progress import RemoteProgress
 from account.progress_sync import ProgressSync
+from account.session import RateLimitError
 from account.sync_store import SyncStore
 
 VIDEO = "b0b3d510-1da2-4bcb-9d6c-9d13d23b38b1"
@@ -139,7 +140,8 @@ def action(plugin, monkeypatch, tmp_path):
     dialog = windows[13001]
     dialog.show = dialog.close = lambda: None
     monkeypatch.setattr(plugin.xbmcgui, "WindowXMLDialog", lambda *_: dialog, raising=False)
-    monkeypatch.setattr(plugin.xbmc, "Monitor", lambda: None)  # Unit fake completes GUI dispatch inline.
+    monkeypatch.setattr(plugin.xbmc, "Monitor", lambda: types.SimpleNamespace(
+        waitForAbort=lambda _: False, abortRequested=lambda: False))
 
     def dispatch(command):
         assert command == "Dialog.Close(13001,true)"
@@ -194,7 +196,7 @@ def test_only_origin_list_uses_confirmation_during_dispatch(action, monkeypatch,
     params = {"id": VIDEO} if uuid_only else {"episode": "1105"}
     if context == "stale-origin":
         params["origin"] = "no-longer-visible"
-    assert plugin.handle_mark_watched(params) is True
+    assert plugin.handle_mark_watched(params) is (context != "switched-during-read")
     assert refreshed == (["Dialog.Close(13001,true)"] if context in ("same", "switched-while-rendering") else [])
     if context == "same":
         [result] = projected
@@ -248,10 +250,91 @@ def test_failed_manual_mark_is_queued_but_cannot_claim_watched(action):
 
 def test_successful_post_without_confirmed_readback_does_not_claim_success(action):
     plugin, api, store, _, refreshed = action
-    api.read = lambda video_id: RemoteProgress("valid", 75)
+    def stale(video_id):
+        api.reads.append(video_id)
+        return RemoteProgress("valid", 75)
+    api.read = stale
     assert plugin.handle_mark_watched({"episode": "1105"}) is False
     assert api.writes == [(VIDEO, 300)]
+    assert api.reads == [VIDEO, VIDEO]
     assert store.pending("synthetic-account", VIDEO) is None
+    assert refreshed == []
+
+
+@pytest.mark.parametrize("uuid_only", [False, True])
+@pytest.mark.parametrize("stale", [RemoteProgress("valid", 0), RemoteProgress("absent")])
+def test_stale_first_readback_refreshes_after_one_confirmation_get(action, monkeypatch, uuid_only, stale):
+    plugin, api, store, _, refreshed = action
+    read = api.read
+
+    def delayed(video_id):
+        progress = read(video_id)
+        return stale if len(api.reads) == 1 else progress
+
+    api.read = delayed
+    monkeypatch.setattr(plugin, "catalog_video_by_id", lambda _: {"id": VIDEO, "source_length": 300})
+    params = {"id": VIDEO} if uuid_only else {"episode": "1105"}
+    assert plugin.handle_mark_watched(params) is True
+    assert api.writes == [(VIDEO, 300)]
+    assert api.reads == [VIDEO, VIDEO]
+    assert store.pending_uploads("synthetic-account") == []
+    assert refreshed == ["Dialog.Close(13001,true)"]
+
+
+@pytest.mark.parametrize("error", [RateLimitError, RuntimeError])
+def test_failed_readback_does_not_retry_or_refresh(action, error):
+    plugin, api, _, _, refreshed = action
+
+    def fail(video_id):
+        api.reads.append(video_id)
+        raise error("synthetic read failure")
+
+    api.read = fail
+    assert plugin.handle_mark_watched({"episode": "1105"}) is False
+    assert api.writes == [(VIDEO, 300)]
+    assert api.reads == [VIDEO]
+    assert refreshed == []
+
+
+@pytest.mark.parametrize("stop", ["abort", "deadline", "late-reply", "account", "instance", "instance-during-get"])
+def test_stale_readback_stops_when_its_retry_is_no_longer_usable(action, monkeypatch, stop):
+    plugin, api, _, _, refreshed = action
+    read = api.read
+    now = [100.0]
+    label = plugin.xbmc.getInfoLabel
+
+    def replace_instance():
+        monkeypatch.setattr(plugin.xbmc, "getInfoLabel",
+                            lambda key: label(key) if key == "Container.FolderPath" else "new-instance")
+
+    def wait_for_abort(seconds):
+        assert 0 < seconds < 1
+        if stop == "deadline":
+            now[0] += 5
+        if stop == "account":
+            monkeypatch.setattr(plugin, "_session_file_identity", lambda: (5, 6, 7, 8))
+        if stop == "instance":
+            replace_instance()
+        return stop == "abort"
+
+    def delayed(video_id):
+        progress = read(video_id)
+        if len(api.reads) == 1:
+            return RemoteProgress("valid", 0)
+        if stop == "late-reply":
+            now[0] += 5
+        if stop == "instance-during-get":
+            replace_instance()
+        return progress
+
+    monkeypatch.setattr(plugin, "time", types.SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(plugin.xbmc, "Monitor", lambda: types.SimpleNamespace(
+        waitForAbort=wait_for_abort, abortRequested=lambda: False))
+    api.read = delayed
+    result = plugin.handle_mark_watched({"episode": "1105"})
+    assert result is (stop == "instance-during-get")  # The server may confirm without a GUI refresh.
+    assert api.reads == ([VIDEO, VIDEO] if stop in {"late-reply", "instance-during-get"} else [VIDEO])
+    assert api.writes == [(VIDEO, 300)]
     assert refreshed == []
 
 
