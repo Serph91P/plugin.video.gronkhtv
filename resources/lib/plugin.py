@@ -9,6 +9,7 @@ import json
 import math
 import threading
 from functools import lru_cache
+from hashlib import sha256
 from http.client import HTTPException
 import time
 import xbmcvfs
@@ -32,7 +33,9 @@ from context_menu import (
 )
 from gronkhtv_api import (
     API_BASE,
+    OFFICIAL_VIEWS_CURSOR,
     _optional_uuid,
+    catalog_official_views,
     catalog_playlist,
     catalog_playlist_path,
     catalog_playlist_videos,
@@ -94,6 +97,7 @@ _WATCHED_DIR = os.path.join(_ADDON_DATA, "watched_episodes")
 _FAVORITES_FILE = os.path.join(_ADDON_DATA, "favorites.json")
 _ACCOUNT_COOKIE_FILE = os.path.join(_ADDON_DATA, "account", "cookies.txt")
 _PROGRESS_SYNC_FILE = os.path.join(_ADDON_DATA, "account", "progress-sync.sqlite3")
+_WATCHED_READBACK = "gronkhtv.confirmed-watched"
 
 
 def _sync_account_indicator_from_storage():
@@ -436,6 +440,10 @@ def _listing_account_progress(videos, timeout_seconds=2.25, maximum_reads=None, 
     if progress_sync is None:
         return {}
     deadline = time.monotonic() + timeout_seconds
+    confirmed = _take_watched_readback(videos)
+    results = ({(video["id"] if uuid_only else video.get("episode")): confirmed["progress"]
+                for video in videos if isinstance(video, dict) and _matches_watched_readback(video, confirmed)}
+               if confirmed else {})
     candidates = []
     attempted_items = 0
     for video in videos:
@@ -443,6 +451,8 @@ def _listing_account_progress(videos, timeout_seconds=2.25, maximum_reads=None, 
             break
         if not isinstance(video, dict):
             continue
+        if (video.get("id") if uuid_only else video.get("episode")) in results:
+            continue  # Do not lose the action's server readback to this page's deadline.
         if uuid_only:
             video_id = _optional_uuid(video.get("id"))
             if video_id:
@@ -481,7 +491,6 @@ def _listing_account_progress(videos, timeout_seconds=2.25, maximum_reads=None, 
             video_id = resolved[0]
         if video_id and time.monotonic() < deadline:
             candidates.append((episode, video_id))
-    results = {}
     lock = threading.Lock()
     done = threading.Event()
     work = iter(candidates)
@@ -513,7 +522,7 @@ def _listing_account_progress(videos, timeout_seconds=2.25, maximum_reads=None, 
     if candidates:
         done.wait(max(0, deadline - time.monotonic()))
     with lock:
-        if uuid_only and not progress_sync.is_active():
+        if (uuid_only or confirmed) and not progress_sync.is_active():
             return {}
         return dict(results)
 
@@ -1025,7 +1034,11 @@ def list_videos(category, offset=0, search_str="", game_id=None):
 
         tag = list_item.getVideoInfoTag()
         tag.setMediaType("video")
-        tag.setTitle(video["title"])
+        title = video["title"]
+        if account_mode and watched:
+            title = f"{title} [{xbmc.getLocalizedString(16102)}]"
+            list_item.setLabel(title)
+        tag.setTitle(title)
         tag.setGenres(genres)
         tag.setDuration(video.get("video_length", 0))
         tag.setEpisode(ep)
@@ -1662,8 +1675,18 @@ def _refresh_videothek_listing():
 
 def _list_videothek_videos(params):
     playlist = _optional_uuid(params.get("playlist"))
+    cursor = params.get("cursor", "")
+    # Keep stored raw search continuations valid; only the menu entry starts the new ranking.
+    ranked = (params.get("order") == "views" and not any(k in params for k in ("query", "tag", "series", "season", "playlist"))
+              and (cursor.startswith(OFFICIAL_VIEWS_CURSOR) or not cursor and str(params.get("page", 1)) == "1"))
     if playlist:
         rows, more = catalog_playlist_videos(playlist, params.get("page", 1))
+    elif ranked:
+        xbmcplugin.setPluginCategory(_HANDLE, _addon.getLocalizedString(30302))
+        rows, more = catalog_official_views(params.get("page", 1), cursor)
+        if rows is None:
+            _videothek_folder(_addon.getLocalizedString(30322), "videothek_videos", order="views")
+            return
     else:
         rows, more = catalog_videos(**{key: params[key] for key in ("page", "query", "tag", "order", "series", "season", "cursor")
                                        if key in params})
@@ -1724,7 +1747,9 @@ def _list_videothek_videos(params):
         if account_mode and not _account_watched(remote or {}, duration):
             context.append(_mark_watched_menu(episode=episode, video_id=video_id))
         jump_context = playback_context
-        if not jump_context and video["series_id"]:
+        if ranked:
+            jump_context = {"series": video["series_id"], "season": video["season_id"]}
+        elif not jump_context and video["series_id"]:
             try:
                 detail = catalog_video_by_id(video_id)
             except (RuntimeError, ValueError, HTTPException):
@@ -2154,10 +2179,52 @@ def handle_play_resume(params):
     return False
 
 
+def _watched_listing_key(url):
+    base, _, query = url.partition("?")
+    params = parse_qsl(query, keep_blank_values=True)
+    if base != _URL or dict(params).get("action") not in {
+        "listing", "list_game_videos", "videothek_videos", "videothek_playlist_videos", "videothek_seasons",
+    }:
+        return None
+    return sha256(urlencode(sorted(params)).encode()).hexdigest()
+
+
+def _invoked_watched_listing():
+    return _watched_listing_key(_URL + sys.argv[2]) if len(sys.argv) > 2 else None
+
+
+def _matches_watched_readback(video, confirmed):
+    if video.get("id"):
+        return video["id"] == confirmed["id"]
+    return confirmed["episode"] is not None and video.get("episode") == confirmed["episode"]
+
+
+def _take_watched_readback(videos):
+    """Use one confirmed server read across Kodi's separate action and directory invocations."""
+    listing = _invoked_watched_listing()
+    if not listing:
+        return None
+    window = xbmcgui.Window(xbmcgui.getCurrentWindowId())
+    value = window.getProperty(_WATCHED_READBACK)
+    if not value:
+        return None
+    confirmed = json.loads(value)
+    if (confirmed["expires"] < time.monotonic()
+            or tuple(confirmed["session"]) != _session_file_identity()):
+        window.clearProperty(_WATCHED_READBACK)
+    elif (listing == confirmed["listing"] and listing == _watched_listing_key(xbmc.getInfoLabel("Container.FolderPath"))
+          and any(isinstance(video, dict) and _matches_watched_readback(video, confirmed) for video in videos)):
+        window.clearProperty(_WATCHED_READBACK)
+        return confirmed
+    return None
+
+
 def _mark_watched_menu(*, episode, video_id):
     params = {"episode": episode} if episode is not None else {}
     if _optional_uuid(video_id):
         params["id"] = video_id
+    if origin := _invoked_watched_listing():
+        params["origin"] = origin
     return _addon.getLocalizedString(30227), f"RunPlugin({get_url(action='mark_watched', **params)})"
 
 
@@ -2165,25 +2232,35 @@ def handle_mark_watched(params):
     """Explicit account command; never replace it with a private Kodi marker."""
     message = 30223
     if _account_progress_enabled():
+        listing = _watched_listing_key(xbmc.getInfoLabel("Container.FolderPath"))
+        window_id = xbmcgui.getCurrentWindowId()
+        session = _session_file_identity()
         progress_sync = _account_progress_sync()
         if progress_sync is not None:
             try:
                 expected_id = _optional_uuid(params.get("id"))
                 if "id" in params and not expected_id:
                     raise ValueError("Invalid video identity")
-                if "episode" in params:
-                    info = get_video_info(_positive_int(params["episode"], "episode"))
-                else:
-                    info = catalog_video_by_id(expected_id)
+                episode = _positive_int(params["episode"], "episode") if "episode" in params else None
+                info = get_video_info(episode) if episode is not None else catalog_video_by_id(expected_id)
                 video_id = _optional_uuid(info.get("id")) if isinstance(info, dict) else None
                 if not video_id or (expected_id and video_id != expected_id):
                     raise ValueError("Video identity unavailable")
                 duration = _non_negative_finite(info.get("source_length"), "duration")
                 state = progress_sync.mark_watched(video_id, duration)
                 if state == "synchronized":
-                    confirmed = _account_watched(progress_sync.prepare_playback(video_id), duration)
-                    xbmc.executebuiltin("Container.Refresh")
-                    if confirmed:
+                    confirmed = progress_sync.prepare_playback(video_id)
+                    if _account_watched(confirmed, duration):
+                        if (listing and params.get("origin", listing) == listing
+                                and session and session == _session_file_identity()
+                                and progress_sync.is_active()
+                                and window_id == xbmcgui.getCurrentWindowId()
+                                and listing == _watched_listing_key(xbmc.getInfoLabel("Container.FolderPath"))):
+                            xbmcgui.Window(window_id).setProperty(_WATCHED_READBACK, json.dumps({
+                                "listing": listing, "session": session, "id": video_id, "episode": episode,
+                                "progress": confirmed, "expires": time.monotonic() + 15,
+                            }))
+                            xbmc.executebuiltin("Container.Refresh")
                         return True
                     message = 30230
                 else:

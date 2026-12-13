@@ -1,6 +1,7 @@
 import json
 import math
 from hashlib import sha256
+from time import monotonic
 from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urlencode, urlsplit
 from urllib.request import Request, urlopen
@@ -15,6 +16,7 @@ _MAX_URL_DECODE_ROUNDS = 4
 _MAX_CHAPTER_ROUTE_OFFSET = 31536000
 _CATALOG_PAGE_SIZE = 20
 _CATALOG_REQUEST_BUDGET = 5
+OFFICIAL_VIEWS_CURSOR = "official-views:"
 DEFAULT_HEADERS = {
     "User-Agent": _UA,
     "Accept": "application/json",
@@ -321,6 +323,67 @@ def _catalog_matches(response, tag):
         video = _catalog_video(row)
         if video:
             yield video
+
+
+def catalog_official_views(page=1, cursor=None):
+    """Rank episodes from the official website's Let's Plays collection."""
+    page = _positive_int(page, "page")
+    deadline = monotonic() + 8
+    requests_left = 12  # The current public collection takes seven requests.
+
+    def fetch(request, *args):
+        nonlocal requests_left
+        if not requests_left or monotonic() >= deadline:
+            raise RuntimeError("Official Let's Plays catalog exceeded its loading budget")
+        requests_left -= 1
+        response = request(*args)
+        if not isinstance(response, dict) or not isinstance(response.get("data"), list):
+            raise ValueError("Invalid official Let's Plays response")
+        return response
+
+    def pages(request, arguments):
+        number = 1
+        while number:
+            response = fetch(request, *arguments(number))
+            meta = _mapping(response.get("meta"))
+            if meta.get("current_page") != number or _as_int(meta.get("last_page"), 0) < number:
+                raise ValueError("Invalid official Let's Plays pagination")
+            yield from _rows(response["data"])
+            number = _next_page(response, number)
+
+    videos = {}
+    playlists = pages(post_json, lambda n: ("/playlists/search", {"letsplays": True, "page": n}))
+    for row in playlists:
+        series = _optional_uuid(row.get("id"))
+        if not (series and _public_playlist(row) and row["is_season_mode"] and row.get("is_official") is True):
+            continue
+        seasons = fetch(get_json, f"/playlists/{series}/seasons")
+        for season_row in _rows(seasons["data"]):
+            season = _optional_uuid(season_row.get("id"))
+            meta = _mapping(season_row.get("meta"))
+            if not (season and meta.get("is_public") is True and _optional_uuid(meta.get("playlist_id")) == series):
+                continue
+            path = f"/playlists/{series}/seasons/{season}/videos"
+            for entry in pages(get_json, lambda n: (f"{path}?page={n}",)):
+                video = _catalog_video(entry)
+                if video and type(entry.get("views")) is int and video["views"] >= 0:
+                    video.update(series_id=series, season_id=season)
+                    previous = videos.setdefault(video["id"], video)
+                    if video["views"] > previous["views"]:
+                        videos[video["id"]] = video
+
+    ranked = sorted(videos.values(), key=lambda row: (-row["views"], row["id"]))
+    # Refetch bounded public data rather than persisting account-derived rows.
+    # If the ordered IDs change, an old cursor must not skip or duplicate rows.
+    fingerprint = sha256(",".join(row["id"] for row in ranked).encode()).hexdigest()[:16]
+    if page > 1 and cursor != f"{OFFICIAL_VIEWS_CURSOR}{page}:{fingerprint}":
+        return None, None  # The directory offers a restart at the new ranking.
+    start = (page - 1) * _CATALOG_PAGE_SIZE
+    stop = start + _CATALOG_PAGE_SIZE
+    more = None
+    if stop < len(ranked):
+        more = {"page": page + 1, "cursor": f"{OFFICIAL_VIEWS_CURSOR}{page + 1}:{fingerprint}"}
+    return ranked[start:stop], more
 
 
 def catalog_series(page):

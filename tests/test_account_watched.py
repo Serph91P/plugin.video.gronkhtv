@@ -42,6 +42,7 @@ def test_checkmark_from_server_flag_or_user_approved_95_percent(plugin, monkeypa
     item, endings = render(plugin, monkeypatch, offset, marked)
     assert item.tag.calls["setPlaycount"] == [((int(expected),), {})]
     if expected:
+        assert item.label == "Synthetic [Watched]"
         assert "setResumePoint" not in item.tag.calls
         assert not any("action=play_resume" in url for _, url in item.context_menu)
     assert endings == [((plugin._HANDLE,), {"cacheToDisc": False})]
@@ -123,7 +124,55 @@ def action(plugin, monkeypatch, tmp_path):
     monkeypatch.setattr(plugin, "mark_watched", lambda *a: pytest.fail("private watched state mutated"))
     monkeypatch.setattr(plugin, "remove_record", lambda *a: pytest.fail("private resume state mutated"))
     monkeypatch.setattr(plugin.xbmc, "executebuiltin", lambda command: refreshed.append(command), raising=False)
+    folder = plugin._URL + "?action=listing&category=Archive"
+    monkeypatch.setattr(plugin.sys, "argv", [plugin._URL, "1", "?" + folder.split("?", 1)[1]])
+    monkeypatch.setattr(plugin.xbmc, "getInfoLabel", lambda label: folder, raising=False)
+    monkeypatch.setattr(plugin.xbmcgui, "getCurrentWindowId", lambda: 10025, raising=False)
+    monkeypatch.setattr(plugin, "_session_file_identity", lambda: (1, 2, 3, 4))
+    props = {}
+    window = types.SimpleNamespace(getProperty=lambda key: props.get(key, ""), setProperty=props.__setitem__,
+                                   clearProperty=lambda key: props.pop(key, None))
+    monkeypatch.setattr(plugin.xbmcgui, "Window", lambda window_id: window, raising=False)
     return plugin, api, store, sync, refreshed
+
+
+@pytest.mark.parametrize("uuid_only", [True, False])
+@pytest.mark.parametrize("context", ["same", "changed-list", "changed-cookie", "other-window", "stale-origin", "switched-during-read"])
+def test_only_origin_list_uses_confirmation_once_when_reread_unavailable(action, monkeypatch, uuid_only, context):
+    plugin, remote, _, _, refreshed = action
+    folder = plugin._URL + ("?action=videothek_videos" if uuid_only else "?action=list_game_videos&game_id=demo")
+    active = [folder, 10025, (1, 2, 3, 4)]
+    monkeypatch.setattr(plugin.xbmc, "getInfoLabel", lambda label: active[0])
+    monkeypatch.setattr(plugin.xbmcgui, "getCurrentWindowId", lambda: active[1])
+    monkeypatch.setattr(plugin, "_session_file_identity", lambda: active[2])
+    monkeypatch.setattr(plugin.sys, "argv", [plugin._URL, "1", "?" + folder.split("?", 1)[1]])
+    monkeypatch.setattr(plugin, "catalog_video_by_id", lambda video_id: {"id": VIDEO, "source_length": 300})
+    read = remote.read
+
+    def confirm(video_id):
+        if context == "changed-list":
+            active[0] = folder + "&page=2"
+        elif context == "other-window":
+            active[1] = 10000
+        elif context == "switched-during-read":
+            active[2] = (5, 6, 7, 8)
+        return read(video_id)
+
+    remote.read = confirm
+    params = {"id": VIDEO} if uuid_only else {"episode": "1105"}
+    if context == "stale-origin":
+        params["origin"] = "no-longer-visible"
+    assert plugin.handle_mark_watched(params) is True
+    if context == "changed-cookie":
+        active[2] = (5, 6, 7, 8)
+    assert refreshed == (["Container.Refresh"] if context in ("same", "changed-cookie") else [])
+    remote.read = lambda video_id: RemoteProgress("unavailable", None)
+    row = {"id": VIDEO, "episode": 1105, "video_length": 300}
+    result = plugin._listing_account_progress([row], uuid_only=uuid_only)
+    assert bool(result) is (context == "same")
+    if result:
+        assert plugin._account_watched(result[VIDEO if uuid_only else 1105], 300)
+    assert plugin._listing_account_progress([row], uuid_only=uuid_only) == {}
 
 
 def test_manual_mark_posts_end_then_reads_back_and_refreshes_without_private_state(action):
@@ -151,7 +200,7 @@ def test_successful_post_without_confirmed_readback_does_not_claim_success(actio
     assert plugin.handle_mark_watched({"episode": "1105"}) is False
     assert api.writes == [(VIDEO, 300)]
     assert store.pending("synthetic-account", VIDEO) is None
-    assert refreshed == ["Container.Refresh"]
+    assert refreshed == []
 
 
 @pytest.mark.parametrize("duration", [0, -1, True, math.nan, math.inf])
@@ -204,7 +253,7 @@ def test_uuid_mark_uses_bound_progress_and_only_reports_confirmed_readback(actio
     result = plugin.handle_mark_watched({"id": VIDEO})
     assert result is (case == "ok")
     assert remote.writes == ([(VIDEO, 300)] if case in ("ok", "pending", "unconfirmed") else [])
-    assert refreshed == (["Container.Refresh"] if case in ("ok", "unconfirmed") else [])
+    assert refreshed == (["Container.Refresh"] if case == "ok" else [])
     assert bool(store.pending_uploads("synthetic-account")) is (case == "pending")
     if case == "ok":
         assert remote.reads == [VIDEO]

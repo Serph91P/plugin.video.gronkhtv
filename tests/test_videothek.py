@@ -74,7 +74,99 @@ def test_tag_filter_verifies_rows_and_continues_through_empty_pages(monkeypatch)
     assert api.catalog_videos(page=3, tag=22) == ([], None)
 
 
-@pytest.mark.parametrize('route', ['', '&query=demo', '&order=views', '&tag=22'])
+def test_most_viewed_ranks_official_episodes_without_scanning_stream_prefix(plugin, kodi, monkeypatch):
+    ids = [str(UUID(int=n)) for n in range(1, 25)]
+    source = [dict(video(i), views=n) for n, i in enumerate(ids)]
+    official = series_row(SERIES, 'Official')
+    calls = []
+
+    def post(path, payload):
+        calls.append((path, payload))
+        if path == '/playlists/search':
+            assert payload == {'letsplays': True, 'page': 1}
+            return page([official], 1, 1)
+        n = payload['page']
+        return page([video(B, kind='stream')] if n <= 6 else source, n, 7)
+
+    def get(path):
+        if path == f'/playlists/{SERIES}/seasons':
+            return {'data': [{'id': SEASON, 'meta': {'playlist_id': SERIES, 'is_public': True}}]}
+        if path == f'/playlists/{SERIES}/seasons/{SEASON}/videos?page=1':
+            return page([*source[:20], video(B, kind='stream')], 1, 2)
+        if path == f'/playlists/{SERIES}/seasons/{SEASON}/videos?page=2':
+            return page([source[19], *source[20:]], 2, 2)
+        raise AssertionError(path)
+
+    monkeypatch.setattr(api, 'post_json', post)
+    monkeypatch.setattr(api, 'get_json', get)
+    ranked = ids[::-1]
+    plugin.router('action=videothek_videos&order=views')
+    assert [item.label for _, item, folder in kodi.items if not folder] == ranked[:20]
+    next_link, _, is_folder = kodi.items[-1]
+    assert is_folder and parse_qs(urlsplit(next_link).query)['page'] == ['2']
+    kodi.items.clear()
+    plugin.router(urlsplit(next_link).query)
+    assert [item.label for _, item, folder in kodi.items if not folder] == ranked[20:]
+    assert not any(folder for _, _, folder in kodi.items)
+    assert all(path == '/playlists/search' for path, _ in calls)
+
+    source[0]['views'] = 999
+    kodi.items.clear()
+    plugin.router(urlsplit(next_link).query)
+    [(restart, item, folder)] = kodi.items
+    assert folder and item.label == '30322'
+    assert parse_qs(urlsplit(restart).query) == {'action': ['videothek_videos'], 'order': ['views']}
+    kodi.items.clear()
+    plugin.router(urlsplit(restart).query)
+    assert kodi.items[0][1].label == ids[0]
+
+
+@pytest.mark.parametrize('outcome', ['empty', 'failure'])
+def test_most_viewed_distinguishes_empty_from_provider_failure_and_retries(plugin, kodi, monkeypatch, outcome):
+    def post(path, payload):
+        if outcome == 'failure':
+            raise RuntimeError('provider unavailable')
+        return page([], 1, 1)
+
+    monkeypatch.setattr(api, 'post_json', post)
+    route = 'action=videothek_videos&order=views'
+    plugin.router(route)
+    assert not kodi.items
+    assert kodi.ended[-1]['succeeded'] is (outcome == 'empty')
+    assert kodi.notifications[-1][1] == ('30308' if outcome == 'empty' else '30309')
+    monkeypatch.setattr(api, 'post_json', lambda path, payload: page([], 1, 1))
+    plugin.router(route)
+    assert kodi.ended[-1]['succeeded'] is True
+    assert kodi.notifications[-1][1] == '30308'
+
+
+def test_legacy_most_viewed_continuation_keeps_raw_page_and_seen_ids(plugin, kodi, monkeypatch):
+    calls = []
+
+    def post(path, payload):
+        calls.append((path, payload))
+        return page([video(A), video(B)], 6, 6)
+
+    monkeypatch.setattr(api, 'post_json', post)
+    # Literal continuation emitted by the previous version of the add-on.
+    plugin.router('action=videothek_videos&order=views&page=6&cursor=b6b4d66b9d60f5ca%3A' + A)
+    assert calls == [('/videos/search', {'order': 'views', 'dir': 'desc', 'page': 6})]
+    assert [(item.label, folder) for _, item, folder in kodi.items] == [(B, False)]
+
+
+def test_official_ranking_stops_at_request_budget_on_unfinished_provider_pages(monkeypatch):
+    def post(path, payload):
+        calls.append(payload['page'])
+        return page([], payload['page'], 100)
+
+    calls = []
+    monkeypatch.setattr(api, 'post_json', post)
+    with pytest.raises(RuntimeError, match='loading budget'):
+        api.catalog_official_views()
+    assert calls == list(range(1, 13))
+
+
+@pytest.mark.parametrize('route', ['', '&query=demo', '&order=views&query=demo', '&tag=22'])
 def test_catalog_navigation_preserves_rest_and_skips_duplicate_across_pages(plugin, kodi, monkeypatch, route):
     ids = [str(UUID(int=n)) for n in range(1, 25)]
     raw = [[video(B, kind='stream')], [video(i) for i in ids[:19]],
@@ -447,9 +539,16 @@ def test_videothek_rows_offer_account_action_and_refresh_to_authoritative_checkm
         return 'synchronized'
 
     monkeypatch.setattr(plugin, '_account_progress_sync', lambda: types.SimpleNamespace(
-        mark_watched=mark, prepare_playback=lambda video_id: stored.copy() if video_id == A else {}))
+        mark_watched=mark, is_active=lambda: True,
+        prepare_playback=lambda video_id: stored.copy() if video_id == A else {}))
     route = {'search': 'videothek_videos&query=title', 'season': f'videothek_videos&series={SERIES}&season={SEASON}'
              }.get(flow, f'videothek_playlist_videos&playlist={SERIES_B}')
+    monkeypatch.setattr(plugin.xbmc, 'getInfoLabel', lambda label: '21.2' if label == 'System.BuildVersion'
+                        else plugin._URL + f'?action={route}')
+    monkeypatch.setattr(plugin.xbmcgui, 'getCurrentWindowId', lambda: 10025, raising=False)
+    monkeypatch.setattr(plugin.xbmcgui, 'Window', lambda _: types.SimpleNamespace(setProperty=lambda *_: None),
+                        raising=False)
+    monkeypatch.setattr(plugin, '_session_file_identity', lambda: (1, 2, 3, 4))
 
     def refresh(command):
         assert command == 'Container.Refresh'

@@ -185,8 +185,8 @@ msgid "Browse videos"
 msgstr "Videos durchsuchen"
 
 msgctxt "#30302"
-msgid "Most viewed videos"
-msgstr "Meistgesehene Videos"
+msgid "Most viewed (official Let's Plays)"
+msgstr "Meistgesehen (offizielle Let's Plays)"
 
 msgctxt "#30303"
 msgid "Search videos"
@@ -263,3 +263,7 @@ msgstr "Nächste Folge: {title}"
 msgctxt "#30321"
 msgid "Browse by game"
 msgstr "Nach Spielen"
+
+msgctxt "#30322"
+msgid "Ranking changed — reopen from the first page"
+msgstr "Rangliste geändert – wieder auf der ersten Seite öffnen"

@@ -63,6 +63,8 @@ def plugin(monkeypatch, tmp_path):
     xbmc.LOGWARNING = 2
     xbmc.LOGERROR = 3
     xbmc.log = lambda *args, **kwargs: None
+    setattr(xbmc, "getInfoLabel", lambda _label: "")
+    setattr(xbmc, "getLocalizedString", lambda key: "Watched" if key == 16102 else str(key))
     xbmc.executebuiltin = lambda *args, **kwargs: None
     xbmc.sleep = lambda milliseconds: None
     xbmc.Player = lambda: pytest.fail("player reached before route validation")
@@ -78,6 +80,7 @@ def plugin(monkeypatch, tmp_path):
     xbmcgui.INPUT_ALPHANUM = 0
     xbmcgui.ALPHANUM_HIDE_INPUT = 1
     xbmcgui.Dialog = FakeDialog
+    setattr(xbmcgui, "getCurrentWindowId", lambda: 10000)
     xbmcgui.ListItem = object
 
     xbmcplugin = types.ModuleType("xbmcplugin")
@@ -1059,8 +1062,12 @@ class RecordingTag:
 
 class RecordingListItem:
     def __init__(self, label=None, path=None):
+        self.label = label
         self.context_menu = []
         self.tag = RecordingTag()
+
+    def setLabel(self, label):
+        self.label = label
 
     def setArt(self, art):
         pass
