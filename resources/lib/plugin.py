@@ -1750,7 +1750,13 @@ def _offer_successor(watcher, video_id, context, detail, session_identity):
         if successor and valid():
             title, route = successor
             message = _addon.getLocalizedString(30320).format(title=title)
-            if xbmcgui.Dialog().yesno(_plugin, message) and valid():
+            if not xbmcgui.Dialog().yesno(_plugin, message):
+                return
+            # Kodi can show the confirmation while the queued listing refresh is still busy.
+            while xbmc.getCondVisibility("Window.IsActive(busydialog)"):
+                if monitor.waitForAbort(0.1) or not valid():
+                    return
+            if valid():
                 xbmc.executebuiltin(f"PlayMedia({get_url(**route)},noresume)")
     except (RuntimeError, ValueError) as exc:
         xbmc.log(f"[Gronkh.tv] Continuation unavailable ({type(exc).__name__})", xbmc.LOGWARNING)

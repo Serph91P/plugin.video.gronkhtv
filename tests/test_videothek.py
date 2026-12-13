@@ -647,12 +647,25 @@ def test_videothek_passes_selected_preview_to_playback_osd(plugin, kodi, provide
     assert item.art == ({'thumb': preview, 'landscape': preview} if has_preview else {})
 
 
-@pytest.mark.parametrize('outcome', ['natural', 'decline', 'stop', 'error', 'abort', 'early-end', 'foreign',
-                                    'replace-after-start', 'replace-in-dialog', 'account-in-dialog', 'no-successor'])
-def test_uuid_playback_only_offers_successor_after_own_natural_end(plugin, kodi, provider, tmp_path, monkeypatch, outcome):
+@pytest.mark.parametrize(('outcome', 'progress_route'), [
+    (outcome, None) for outcome in ('natural', 'decline', 'stop', 'error', 'abort', 'early-end', 'foreign',
+                                   'replace-after-start', 'replace-in-dialog', 'account-in-dialog', 'no-successor')
+] + [('natural', 'uuid'), ('natural', 'flat'), ('account-during-refresh', 'uuid')])
+def test_playback_only_offers_successor_after_own_natural_end(plugin, kodi, provider, tmp_path, monkeypatch,
+                                                            outcome, progress_route):
     cookie = provider.connect(tmp_path)
-    provider.settings['sync_watch_progress'] = 'false'
+    provider.settings['sync_watch_progress'] = 'true' if progress_route else 'false'
+    if progress_route == 'flat':
+        path = f'{api.API_BASE}/videos/{A}/playlist'
+        monkeypatch.setattr(plugin, 'get_playlist_url', lambda episode: path)
+        monkeypatch.setattr(plugin, 'get_video_info', lambda episode: {'id': A, 'source_length': 300})
+    if progress_route:
+        folder = f'{plugin._URL}?action=videothek_videos&playlist={SERIES_B}'
+        monkeypatch.setattr(plugin.xbmc, 'getInfoLabel', lambda label: folder, raising=False)
     instances, calls, prompts = [], [], []
+    refresh_in_flight = False
+    dialog_confirmed = False
+    refresh_at_launch = []
     current = None
     aborted = False
     events = iter(['early-end' if outcome == 'early-end' else 'start', outcome])
@@ -669,12 +682,28 @@ def test_uuid_playback_only_offers_successor_after_own_natural_end(plugin, kodi,
 
         isPlayingVideo = isPlaying
 
+        def getPlayingFile(self):
+            return current.path if current is not None else ''
+
+        def getTime(self):
+            return 60
+
+        def getTotalTime(self):
+            return 300
+
+        def getSpeed(self):
+            return 1
+
     def send(name):
         for player in instances:
             getattr(player, name, lambda: None)()
 
-    def wait(_timeout):
-        nonlocal current, aborted
+    def wait(timeout):
+        nonlocal current, aborted, refresh_in_flight
+        if dialog_confirmed and refresh_in_flight and timeout >= 0.1:
+            if outcome == 'account-during-refresh':
+                cookie.write_text('other-account')
+            refresh_in_flight = False
         event = next(events, None)
         if event == 'early-end':
             send('onPlayBackEnded')
@@ -700,7 +729,20 @@ def test_uuid_playback_only_offers_successor_after_own_natural_end(plugin, kodi,
     monkeypatch.setattr(plugin.xbmc, 'Monitor', lambda: types.SimpleNamespace(
         waitForAbort=wait, abortRequested=lambda: aborted,
     ))
-    monkeypatch.setattr(plugin.xbmc, 'executebuiltin', calls.append)
+
+    def builtin(command):
+        nonlocal refresh_in_flight
+        if command == 'Container.Refresh':
+            # Kodi can still be loading the list when an asynchronous builtin returns.
+            refresh_in_flight = True
+        else:
+            refresh_at_launch.append(refresh_in_flight)
+            calls.append(command)
+
+    monkeypatch.setattr(plugin.xbmc, 'executebuiltin', builtin)
+    monkeypatch.setattr(plugin.xbmc, 'getCondVisibility',
+                        lambda condition: condition == 'Window.IsActive(busydialog)' and refresh_in_flight,
+                        raising=False)
     monkeypatch.setattr(plugin._addon, 'getLocalizedString', lambda key: 'Next episode: {title}' if key == 30320 else str(key))
     outgoing = {'action': 'videothek_play', 'id': B, 'playlist': SERIES_B, 'entry': SEASON_B}
     successor_calls = []
@@ -713,21 +755,28 @@ def test_uuid_playback_only_offers_successor_after_own_natural_end(plugin, kodi,
     monkeypatch.setattr(plugin, 'catalog_successor', successor, raising=False)
 
     def yesno(heading, message):
+        nonlocal dialog_confirmed
         prompts.append((heading, message))
         if outcome == 'replace-in-dialog':
             send('onPlayBackStarted')
         if outcome == 'account-in-dialog':
             cookie.write_text('other-account')
-        return outcome != 'decline'
+        dialog_confirmed = outcome != 'decline'
+        return dialog_confirmed
 
     monkeypatch.setattr(plugin.xbmcgui, 'Dialog', lambda: types.SimpleNamespace(yesno=yesno))
-    plugin.router(f'action=videothek_play&id={A}&playlist={SERIES_B}&entry={SEASON}')
+    action = 'action=play&video=1135' if progress_route == 'flat' else 'action=videothek_play'
+    plugin.router(f'{action}&id={A}&playlist={SERIES_B}&entry={SEASON}')
     assert kodi.playback[-1][0]
-    may_offer = outcome in ('natural', 'decline', 'replace-in-dialog', 'account-in-dialog', 'no-successor')
+    may_offer = outcome in ('natural', 'decline', 'replace-in-dialog', 'account-in-dialog',
+                            'account-during-refresh', 'no-successor')
     assert successor_calls == ([(A, {'playlist': SERIES_B, 'entry': SEASON})] if may_offer else [])
     assert prompts == ([('Gronkh.tv', 'Next episode: The actual title')] if may_offer and outcome != 'no-successor' else [])
     assert calls == ([f'PlayMedia(plugin://plugin.video.gronkhtv/?action=videothek_play&id={B}&playlist={SERIES_B}&entry={SEASON_B},noresume)']
                      if outcome == 'natural' else [])
+    if progress_route:
+        assert provider.posts() == [('alice', 'POST', f'/watched/progress/{A}', {'offset': 60.0})]
+        assert refresh_at_launch == ([False] if outcome == 'natural' else []), 'PlayMedia during directory refresh'
 
 
 def playback_samples(plugin, kodi, monkeypatch, before, after, *, native_pause=False):
