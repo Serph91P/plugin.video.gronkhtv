@@ -560,7 +560,8 @@ def test_videothek_rows_offer_account_action_and_refresh_to_authoritative_checkm
     plugin.router(urlsplit(command.removeprefix('RunPlugin(').removesuffix(')')).query)
     assert operations == [(A, 300)]
     item = kodi.items[0][1]
-    assert item.playcount == 1 and item.label.endswith('[Watched]')
+    assert item.playcount == 1
+    assert item.label == item.title == video(A)['title']
     assert not any(label == '30227' for label, _ in item.context)
 
 
@@ -1186,8 +1187,8 @@ def test_videothek_progress_is_readable_before_play(plugin, kodi, monkeypatch, t
     plugin.router('action=videothek_videos')
     _, item, folder = kodi.items[0]
     assert not folder
-    assert '25.0%' in item.label and '0:01:15' in item.label
-    assert '25.0%' in item.plot and '0:01:15' in item.plot
+    assert item.label == item.title == A
+    assert '25.0%' not in item.plot and '0:01:15' not in item.plot
     assert item.resume == (75, 300) and item.playcount == 0
     assert not kodi.playback and not provider.posts()
 
@@ -1224,10 +1225,10 @@ def test_videothek_nexus_shields_listing_from_local_bookmark(
     assert route.endswith(f'?action=videothek_play&id={A}')
     if offset:
         assert item.properties['WatchedProgress'] == '25'
-        assert '25.0%' in item.title and '25.0%' in item.plot
     else:
         assert 'WatchedProgress' not in item.properties
-        assert '25.0%' not in item.title and '25.0%' not in item.plot
+    assert item.title == item.label == video(A)['title']
+    assert '25.0%' not in item.plot
 
 
 @pytest.mark.parametrize('choice', [0, 1, -1])
@@ -1289,15 +1290,16 @@ def test_videothek_search_refreshes_results_without_reopening_keyboard(plugin, k
     assert commands == ['Container.Update(plugin://plugin.video.gronkhtv/?action=videothek_videos&query=Demo+%2B+Test)']
     query = urlsplit(commands[0].removeprefix('Container.Update(').removesuffix(')')).query
     kodi.query = ''
-    for progress, expected in [({'offset': 90}, '30.0%'), ({'offset': 15}, '5.0%'), ({'offset': 0}, None)]:
+    for progress in [{'offset': 90}, {'offset': 15}, {'offset': 0}]:
         provider.offsets['alice', A] = progress
         kodi.items.clear()
         plugin.router(query)
         item = kodi.items[0][1]
-        if expected:
-            assert expected in item.label and item.resume == (progress['offset'], 300)
+        assert item.label == item.title == A and item.playcount == 0
+        if progress['offset']:
+            assert item.resume == (progress['offset'], 300)
         else:
-            assert item.label == A and 'resume' not in vars(item) and item.playcount == 0
+            assert 'resume' not in vars(item)
         assert not kodi.ended[-1]['cacheToDisc']
     assert not provider.posts()
 
@@ -1305,22 +1307,24 @@ def test_videothek_search_refreshes_results_without_reopening_keyboard(plugin, k
 def test_videothek_successful_pause_and_stop_refresh_current_listing(plugin, kodi, monkeypatch, tmp_path, provider):
     provider.connect(tmp_path / 'client')
     folder = 'action=videothek_videos'
+    monkeypatch.setattr(plugin.xbmc, 'getInfoLabel', lambda label: '21.3' if label == 'System.BuildVersion'
+                        else f'{plugin._URL}?{folder}', raising=False)
     plugin.router(folder)
     route = kodi.items[0][0]
-    monkeypatch.setattr(plugin.xbmc, 'getInfoLabel', lambda label: f'{plugin._URL}?{folder}', raising=False)
     refreshed = []
 
     def builtin(command):
         assert command == 'Container.Refresh'
         kodi.items.clear()
         plugin.router(folder)
-        refreshed.append(kodi.items[0][1].label)
+        item = kodi.items[0][1]
+        refreshed.append((item.label, item.resume))
 
     monkeypatch.setattr(plugin.xbmc, 'executebuiltin', builtin)
     path = f'{api.API_BASE}/videos/{A}/playlist'
     playback_samples(plugin, kodi, monkeypatch, (None, 0, 1), [(path, 60, 0), (path, 90, 1)])
     plugin.router(urlsplit(route).query)
-    assert refreshed == [f'{A} [20.0% (0:01:00)]', f'{A} [30.0% (0:01:30)]']
+    assert refreshed == [(A, (60, 300)), (A, (90, 300))]
 
 
 @pytest.mark.parametrize('watch_progress', [{'offset': 285}, {'offset': 15, 'marked_as_watched': True}])
@@ -1330,7 +1334,7 @@ def test_videothek_watched_projects_without_resuming(plugin, kodi, monkeypatch, 
     plugin.router('action=videothek_videos')
     item = kodi.items[0][1]
     assert item.playcount == 1 and 'resume' not in vars(item)
-    assert 'Watched' in item.label and 'Watched' in item.plot
+    assert item.label == item.title == A and 'Watched' not in item.plot
     playback_samples(plugin, kodi, monkeypatch, (None, 0, 1), [])
     plugin.router(f'action=videothek_play&id={A}')
     assert kodi.playback[-1][1].playcount == 1 and 'resume' not in vars(kodi.playback[-1][1])

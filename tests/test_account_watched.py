@@ -41,9 +41,10 @@ def render(plugin, monkeypatch, offset=0, marked=False, state="valid", account_m
 ])
 def test_checkmark_from_server_flag_or_user_approved_95_percent(plugin, monkeypatch, offset, marked, expected):
     item, endings = render(plugin, monkeypatch, offset, marked)
+    assert item.label == "Synthetic"
+    assert item.tag.calls["setTitle"] == [(("Synthetic",), {})]
     assert item.tag.calls["setPlaycount"] == [((int(expected),), {})]
     if expected:
-        assert item.label == "Synthetic [Watched]"
         assert "setResumePoint" not in item.tag.calls
         assert not any("action=play_resume" in url for _, url in item.context_menu)
     assert endings == [((plugin._HANDLE,), {"cacheToDisc": False})]

@@ -1026,11 +1026,6 @@ def list_videos(category, offset=0, search_str="", game_id=None):
         plot_parts.append(f"Dauer: {duration_str}")
         if games_in_stream:
             plot_parts.append(f"Spiele: {', '.join(games_in_stream)}")
-        if resume_point > 60:
-            progress = (resume_point / resume_duration) * 100 if resume_duration else 0
-            plot_parts.append(
-                f"Fortschritt: {progress:.1f}% ({seconds_to_time(int(resume_point))})"
-            )
         plot_parts.append("")  # Leerzeile
         plot_parts.append("Kapitel:")
         plot_parts.extend(chapters_content)
@@ -1039,11 +1034,7 @@ def list_videos(category, offset=0, search_str="", game_id=None):
 
         tag = list_item.getVideoInfoTag()
         tag.setMediaType("video")
-        title = video["title"]
-        if account_mode and watched:
-            title = f"{title} [{xbmc.getLocalizedString(16102)}]"
-            list_item.setLabel(title)
-        tag.setTitle(title)
+        tag.setTitle(video["title"])
         tag.setGenres(genres)
         tag.setDuration(video.get("video_length", 0))
         tag.setEpisode(ep)
@@ -1726,22 +1717,11 @@ def _list_videothek_videos(params):
             # Nexus treats a zero bookmark with a positive total as set: no DB fallback, no native prompt.
             tag.setResumePoint(0, max(1, duration))
         offset = _videothek_apply_progress(tag, remote, duration, resume=native_bookmark)
-        status = ""
-        if offset:
-            status = f"{offset / duration:.1%} ({seconds_to_time(int(offset))})"
-            if not native_bookmark:
-                item.setProperty("WatchedProgress", str(max(1, int(100 * offset / duration))))
-        elif remote and _account_watched(remote, duration):
-            status = xbmc.getLocalizedString(16102)  # Watched
-        if status:
-            display_title = f'{video["title"]} [{status}]'
-            item.setLabel(display_title)
-            tag.setTitle(display_title)  # Kodi's video sort masks can rebuild the label from the tag.
-        elif account_mode and not remote:
-            status = _addon.getLocalizedString(30231)
-        if status:
+        if offset and not native_bookmark:
+            item.setProperty("WatchedProgress", str(max(1, int(100 * offset / duration))))
+        if account_mode and not remote:
             plot = video["series_title"] or video["description"]
-            tag.setPlot("\n\n".join(filter(None, (status, plot))))
+            tag.setPlot("\n\n".join(filter(None, (_addon.getLocalizedString(30231), plot))))
         episode = video["episode"]
         playback_context = {}
         if playlist:
