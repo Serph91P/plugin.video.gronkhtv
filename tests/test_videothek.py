@@ -1,6 +1,11 @@
+import json
 import threading
 import types
+from http.client import HTTPResponse
+from io import BytesIO
 from pathlib import Path
+from socket import socket
+from typing import cast
 from urllib.parse import parse_qs, parse_qsl, urlsplit
 
 import pytest
@@ -16,6 +21,7 @@ SERIES = '01a1efd4-47c1-72e2-9245-0429a854fa95'
 SEASON = '01a1efd4-4c1f-72f6-86ba-1f4400f748c7'
 SERIES_B = '01a1f3b4-fbbb-7b68-9bed-3bbc6e3b2820'
 SEASON_B = '01a1f3b4-fbbb-7b68-9bed-3bbc6e3b2821'
+_GET_JSON = api.get_json
 
 
 def video(video_id, kind='letsplay', tag_id=22):
@@ -220,6 +226,48 @@ def test_contextless_listing_jumps_only_to_verified_official_season(plugin, kodi
         ('30317', f'Container.Update(plugin://plugin.video.gronkhtv/?action=videothek_videos&series={SERIES}&season={SEASON})'),
         ('30318', f'Container.Update(plugin://plugin.video.gronkhtv/?action=videothek_seasons&series={SERIES})'),
     ] if proof == 'official' else [])
+
+
+@pytest.mark.parametrize('account_transport', [False, True])
+@pytest.mark.parametrize('failed_path', [f'/videos/{A}', f'/playlists/{SERIES}', f'/playlists/{SERIES}/seasons'])
+@pytest.mark.parametrize('query', ['', '&query=title'])
+def test_contextless_listing_survives_truncated_jump_metadata(plugin, kodi, monkeypatch, tmp_path,
+                                                             query, failed_path, account_transport):
+    unrelated = video(B)
+    unrelated['meta'].pop('season')
+    responses = {
+        '/videos/search': page([video(A), unrelated], 1, 2),
+        f'/videos/{A}': {'data': video(A)},
+        f'/playlists/{SERIES}': {'data': playlist(SERIES, seasonal=True, official=True)},
+        f'/playlists/{SERIES}/seasons': {'data': [video(A)['meta']['season']]},
+    }
+    requested = []
+
+    def open_response(request, timeout):
+        path = urlsplit(request.full_url).path.removeprefix('/v3')
+        requested.append(path)
+        body = json.dumps(responses[path]).encode('utf-8')
+        headers = f'HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n'.encode('ascii')
+        wire = BytesIO(headers + (body[:8] if path == failed_path else body))
+        response = HTTPResponse(cast(socket, types.SimpleNamespace(makefile=lambda *_: wire)))
+        response.begin()
+        return response
+
+    monkeypatch.setattr(api, 'get_json', _GET_JSON)
+    monkeypatch.setattr(api, 'urlopen', open_response)
+    session = (plugin.GronkhTVSession(tmp_path / 'unused-cookies', opener=types.SimpleNamespace(open=open_response))
+               if account_transport else None)
+    monkeypatch.setattr(api, '_account_session', session)
+    plugin.router('action=videothek_videos' + query)
+
+    assert failed_path in requested
+    assert kodi.ended[-1]['succeeded'] is True
+    [(first_url, first, first_folder), (second_url, _, second_folder), (next_url, _, next_folder)] = kodi.items
+    assert not first_folder and not second_folder and next_folder
+    assert dict(parse_qsl(urlsplit(first_url).query)) == {'action': 'videothek_play', 'id': A}
+    assert dict(parse_qsl(urlsplit(second_url).query)) == {'action': 'videothek_play', 'id': B}
+    assert dict(parse_qsl(urlsplit(next_url).query)) == dict(parse_qsl('action=videothek_videos&page=2' + query))
+    assert len(first.context) == 1 and first.context[0][1].startswith('RunPlugin(')
 
 
 def test_flat_public_playlist_opens_videos_with_entry_context_and_legacy_link(plugin, kodi, monkeypatch):

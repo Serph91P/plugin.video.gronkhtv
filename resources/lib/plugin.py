@@ -9,6 +9,7 @@ import json
 import math
 import threading
 from functools import lru_cache
+from http.client import HTTPException
 import time
 import xbmcvfs
 import os
@@ -1627,7 +1628,7 @@ def _list_videothek_videos(params):
     def verified_jump(series_id, season_id):
         try:
             return catalog_season_context(series_id, season_id) or {}
-        except (RuntimeError, ValueError):
+        except (RuntimeError, ValueError, HTTPException):
             return {}
 
     for video in rows:
@@ -1674,7 +1675,7 @@ def _list_videothek_videos(params):
         if not jump_context and video["series_id"]:
             try:
                 detail = catalog_video_by_id(video_id)
-            except (RuntimeError, ValueError):
+            except (RuntimeError, ValueError, HTTPException):
                 pass  # An optional context menu must not break the listing.
             else:
                 if detail["series_id"] and detail["season_id"]:
