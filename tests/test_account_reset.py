@@ -27,7 +27,8 @@ def reset_action(plugin, monkeypatch, tmp_path):
                 raise self.error
             self.offset = offset
         def read(self, video_id, *, require_id=False):
-            return RemoteProgress("valid", self.offset, marked_as_watched=False)
+            timestamp = "2026-12-01T10:06:00Z" if self.offset == 0 else "2026-12-01T10:05:00Z"
+            return RemoteProgress("valid", self.offset, timestamp, False)
     api = API()
     store = SyncStore(tmp_path / "uploads.sqlite3")
     sync = ProgressSync(store, api, "synthetic-account")
@@ -128,6 +129,7 @@ def test_reset_route_is_nonplaying(plugin, monkeypatch):
 
 @pytest.mark.parametrize("case", ["ok", "cancel", "wrong-video", "wrong-row", "wrong-instance", "switch-before",
                                    "switch-preflight", "changed-id", "watched", "timeout", "stale", "stale-zero",
+                                   "null-readback", "same-timestamp", "missing-before", "missing-after",
                                    "retry-read", "navigation", "playback-lock", "competing-mark"])
 def test_bound_account_resume_reset(reset_action, monkeypatch, case):
     plugin, api, store, sync, changes = reset_action
@@ -162,6 +164,12 @@ def test_bound_account_resume_reset(reset_action, monkeypatch, case):
         monkeypatch.setattr(plugin, "get_video_info", lambda _: {"id": "a0b3d510-1da2-4bcb-9d6c-9d13d23b38b1"})
     reads = []
     original_read = api.read
+    original_write = api.write
+    unconfirmed = {"stale", "stale-zero", "null-readback", "same-timestamp", "missing-before", "missing-after"}
+
+    if case in unconfirmed:
+        # Acknowledge the zero POST without changing the persistent offset.
+        api.write = lambda video_id, offset: api.writes.append((video_id, offset))
 
     def read(video_id, *, require_id=False):
         reads.append(video_id)
@@ -169,10 +177,15 @@ def test_bound_account_resume_reset(reset_action, monkeypatch, case):
             session[0] = (5, 6, 7, 8)
         if case == "watched":
             return RemoteProgress("valid", 2, marked_as_watched=True)
-        if case == "stale-zero":
-            return (RemoteProgress("valid", 0, "2026-12-01T10:00:00Z", False) if api.writes
-                    else RemoteProgress("valid", 2, "2026-12-01T10:05:00Z", False))
+        if case == "missing-before" and not api.writes:
+            return RemoteProgress("valid", 2, marked_as_watched=False)
         if api.writes:
+            if case == "null-readback":
+                return RemoteProgress("absent")
+            if case in {"stale-zero", "same-timestamp", "missing-before", "missing-after"}:
+                timestamp = {"stale-zero": "2026-12-01T10:00:00Z", "same-timestamp": "2026-12-01T11:05:00+01:00",
+                             "missing-before": "2026-12-01T10:06:00Z", "missing-after": None}[case]
+                return RemoteProgress("valid", 0, timestamp, False)
             if case == "navigation":
                 labels["Container.FolderPath"] += "&page=2"
             if case == "stale" or (case == "retry-read" and len(reads) == 2):
@@ -187,12 +200,11 @@ def test_bound_account_resume_reset(reset_action, monkeypatch, case):
     store.enqueue("other-account", VIDEO, 99)
     command = "&".join(f"{key}={value}" for key, value in params.items())
     if case == "competing-mark":
-        write = api.write
         competitor = ProgressSync(SyncStore(store.path), api, "synthetic-account")
         def race(video_id, offset):
             with ThreadPoolExecutor(max_workers=1) as pool:
                 assert pool.submit(competitor.mark_watched, VIDEO, 300).result(2) == "busy"
-            write(video_id, offset)
+            original_write(video_id, offset)
         api.write = race
     if case == "playback-lock":
         ready, release = Event(), Event()
@@ -211,7 +223,7 @@ def test_bound_account_resume_reset(reset_action, monkeypatch, case):
             worker.result()
     else:
         plugin.router(command)
-    wrote = case in {"ok", "timeout", "stale", "stale-zero", "retry-read", "navigation", "competing-mark"}
+    wrote = case in unconfirmed | {"ok", "timeout", "retry-read", "navigation", "competing-mark"}
     assert api.writes == ([(VIDEO, 0)] if wrote else [])
     old = store.pending("synthetic-account", VIDEO)
     assert (old is None) is wrote
@@ -221,4 +233,9 @@ def test_bound_account_resume_reset(reset_action, monkeypatch, case):
     if refreshed:
         assert refreshed[0]["id"] == VIDEO and refreshed[0]["progress"]["offset"] == 0
         assert sync.prepare_playback(VIDEO)["offset"] == 0
+    if case in unconfirmed:
+        assert plugin.xbmcgui.Dialog.notifications == [(plugin._plugin, "30235", plugin.xbmcgui.NOTIFICATION_WARNING)]
+        assert original_read(VIDEO, require_id=True).offset == 2
+        assert sync.flush(VIDEO) == "synchronized"
+        assert api.writes == [(VIDEO, 0)]
     assert changes == []  # No local side effects or untargeted refresh.

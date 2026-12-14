@@ -2278,15 +2278,13 @@ def _resume_reset_target(listing, instance, session, episode, video_id):
 
 
 def _resume_reset_confirmed(before, after):
-    if after.get("state") == "absent":
-        return True
+    # A missing row or a zero from the same revision does not prove a reset.
     if (after.get("state") != "valid" or after.get("offset") != 0
-            or after.get("marked_as_watched") is not False):
+            or after.get("marked_as_watched") is not False
+            or "updated_at" not in before or "updated_at" not in after):
         return False
-    if "updated_at" not in before:
-        return True
-    return ("updated_at" in after and datetime.fromisoformat(after["updated_at"].replace("Z", "+00:00"))
-            >= datetime.fromisoformat(before["updated_at"].replace("Z", "+00:00")))
+    return (datetime.fromisoformat(after["updated_at"].replace("Z", "+00:00"))
+            > datetime.fromisoformat(before["updated_at"].replace("Z", "+00:00")))
 
 
 def _resume_reset_menu(item, progress, duration, episode, video_id, session, instance):
