@@ -176,6 +176,14 @@ msgctxt "#30235"
 msgid "Progress reset could not be completed or confirmed"
 msgstr "Fortschritt konnte nicht vollständig zurückgesetzt oder bestätigt werden"
 
+msgctxt "#30236"
+msgid "GronkhTV account: Reset resume position"
+msgstr "GronkhTV-Konto: Fortsetzposition zurücksetzen"
+
+msgctxt "#30237"
+msgid "Reset the resume position for this video in your GronkhTV account? Playback will not start."
+msgstr "Die Fortsetzposition dieses Videos im GronkhTV-Konto zurücksetzen? Die Wiedergabe wird nicht gestartet."
+
 msgctxt "#30300"
 msgid "Video library"
 msgstr "Videothek"

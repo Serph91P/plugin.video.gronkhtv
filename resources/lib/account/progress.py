@@ -27,7 +27,7 @@ class ProgressClient:
         self._session = session
         self._timeout = timeout
 
-    def read(self, video_id):
+    def read(self, video_id, *, require_id=False):
         video_id = _video_id(video_id)
         payload = self._session.request_json(
             f"/videos/{video_id}", timeout=self._timeout
@@ -35,7 +35,7 @@ class ProgressClient:
         if not isinstance(payload, dict) or not isinstance(payload.get("data"), dict):
             raise ProgressProtocolError("Video response has no data object")
         data = payload["data"]
-        if "id" in data and _video_id(data["id"]) != video_id:
+        if (require_id or "id" in data) and _video_id(data.get("id")) != video_id:
             raise ProgressProtocolError("Progress response belongs to a different video")
         if "watch_progress" not in data:
             raise ProgressProtocolError("Video response has no watch_progress field")

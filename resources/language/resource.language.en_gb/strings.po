@@ -176,6 +176,14 @@ msgctxt "#30235"
 msgid "Progress reset could not be completed or confirmed"
 msgstr "Progress reset could not be completed or confirmed"
 
+msgctxt "#30236"
+msgid "GronkhTV account: Reset resume position"
+msgstr "GronkhTV account: Reset resume position"
+
+msgctxt "#30237"
+msgid "Reset the resume position for this video in your GronkhTV account? Playback will not start."
+msgstr "Reset the resume position for this video in your GronkhTV account? Playback will not start."
+
 msgctxt "#30300"
 msgid "Video library"
 msgstr "Video library"

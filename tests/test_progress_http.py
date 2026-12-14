@@ -26,7 +26,7 @@ VIDEO = "b0b3d510-1da2-4bcb-9d6c-9d13d23b38b1"
 
 
 def test_two_clients_server_authority_and_durable_failed_post_over_real_http(tmp_path, monkeypatch, plugin):
-    state = {"offset": 75, "fail_post": False, "posts": []}
+    state = {"offset": 75, "fail_post": False, "posts": [], "id": None}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -42,9 +42,12 @@ def test_two_clients_server_authority_and_durable_failed_post_over_real_http(tmp
 
         def do_GET(self):
             if self.path == f"/v3/videos/{VIDEO}":
-                self.reply(200, {"data": {"watch_progress": {
+                data = {"watch_progress": {
                     "offset": state["offset"], "marked_as_watched": False,
-                }}})
+                }}
+                if state["id"] is not None:
+                    data["id"] = state["id"]
+                self.reply(200, {"data": data})
             else:
                 self.reply(404, {})
 
@@ -108,6 +111,18 @@ def test_two_clients_server_authority_and_durable_failed_post_over_real_http(tmp
         assert state["posts"] == [
             {"offset": 150.125}, {"offset": 2.125}, {"offset": 2.125}, {"offset": 300}, {"offset": 0},
         ]
+        # A destructive action needs an explicit, matching identity on readback.
+        assert second.prepare_playback(VIDEO, require_id=True)["state"] == "unavailable"
+        state["id"] = "a0b3d510-1da2-4bcb-9d6c-9d13d23b38b1"
+        assert second.prepare_playback(VIDEO, require_id=True)["state"] == "unavailable"
+        state["id"] = VIDEO
+        state["offset"] = 75
+        assert first.prepare_playback(VIDEO, require_id=True)["offset"] == 75
+        assert first.reset_resume(VIDEO, lambda: True) == "synchronized"
+        assert second.prepare_playback(VIDEO, require_id=True) == {
+            "state": "valid", "offset": 0, "marked_as_watched": False,
+        }
+        assert state["posts"][5:] == [{"offset": 0}]
     finally:
         server.shutdown()
         server.server_close()

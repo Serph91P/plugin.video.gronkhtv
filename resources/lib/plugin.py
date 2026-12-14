@@ -8,6 +8,7 @@ from urllib.request import build_opener, install_opener
 import json
 import math
 import threading
+from datetime import datetime
 from functools import lru_cache
 from hashlib import sha256
 from http.client import HTTPException
@@ -101,6 +102,7 @@ _PROGRESS_SYNC_FILE = os.path.join(_ADDON_DATA, "account", "progress-sync.sqlite
 _WATCHED_READBACK = "gronkhtv.confirmed-watched"
 _WATCHED_LIST_INSTANCE = "gronkhtv.watched-list-instance"
 _WATCHED_REFRESH_INSTANCE = "gronkhtv.watched-refresh-instance"
+_RESUME_RESET_TARGET = "gronkhtv.resume-reset-target"
 
 
 def _sync_account_indicator_from_storage():
@@ -886,10 +888,12 @@ def list_videos(category, offset=0, search_str="", game_id=None):
         return
     favorites_view = not game_id and category == _CATEGORIES[6]
     has_playlist_favorites = favorites_view and _list_kodi_playlist_favorites()
+    session = _session_file_identity() if _account_progress_enabled() else None
     account_progress = _listing_account_progress(videos)
     account_mode = _account_progress_enabled()
+    instance = uuid4().hex if account_mode else None
     if account_mode:
-        xbmcplugin.setProperty(_HANDLE, _WATCHED_LIST_INSTANCE, uuid4().hex)
+        xbmcplugin.setProperty(_HANDLE, _WATCHED_LIST_INSTANCE, instance)
 
     for video in videos:
         list_item = xbmcgui.ListItem(label=video["title"])
@@ -960,11 +964,9 @@ def list_videos(category, offset=0, search_str="", game_id=None):
         if account_mode and not watched:
             cm.append(_mark_watched_menu(episode=ep, video_id=video.get("id")))
 
-        if account_mode and ((remote.get("offset") or 0) > 0 or watched):
-            cm.append((
-                _addon.getLocalizedString(30232),
-                f"RunPlugin(plugin://plugin.video.gronkhtv/?action=reset_resume&episode={ep})",
-            ))
+        if account_mode and (reset := _resume_reset_menu(list_item, remote, video_duration,
+                                                        ep, video.get("id"), session, instance)):
+            cm.append(reset)
 
         # Favoriten-Menü
         if is_favorite(ep):
@@ -1536,6 +1538,7 @@ def router(paramstring):
         "play_from_start": handle_play_from_start,
         "mark_watched": handle_mark_watched,
         "reset_resume": handle_reset_resume,
+        "reset_account_resume": handle_reset_account_resume,
         "jump_to_chapter": jump_to_chapter,
         "add_favorite": handle_add_favorite,
         "remove_favorite": handle_remove_favorite,
@@ -1702,10 +1705,12 @@ def _list_videothek_videos(params):
         rows, more = catalog_videos(**{key: params[key] for key in ("page", "query", "tag", "order", "series", "season", "cursor")
                                        if key in params})
     series, season = _optional_uuid(params.get("series")), _optional_uuid(params.get("season"))
+    session = _session_file_identity() if _account_progress_enabled() else None
     progress = _listing_account_progress(rows, uuid_only=True) if rows else {}
     account_mode = _account_progress_enabled()
+    instance = uuid4().hex if account_mode else None
     if account_mode:
-        xbmcplugin.setProperty(_HANDLE, _WATCHED_LIST_INSTANCE, uuid4().hex)
+        xbmcplugin.setProperty(_HANDLE, _WATCHED_LIST_INSTANCE, instance)
     major = xbmc.getInfoLabel("System.BuildVersion").partition(".")[0]
     # Nexus opens the native resume menu even on non-playable plugin rows.
     native_bookmark = major.isdecimal() and int(major) >= 21
@@ -1748,6 +1753,9 @@ def _list_videothek_videos(params):
         context = [(details_label(), f"RunPlugin({details})")]
         if account_mode and not _account_watched(remote or {}, duration):
             context.append(_mark_watched_menu(episode=episode, video_id=video_id))
+        if account_mode and (reset := _resume_reset_menu(item, remote or {}, duration,
+                                                        episode, video_id, session, instance)):
+            context.append(reset)
         jump_context = playback_context
         if ranked:
             jump_context = {"series": video["series_id"], "season": video["season_id"]}
@@ -2255,6 +2263,114 @@ def _mark_watched_menu(*, episode, video_id):
     if origin := _invoked_watched_listing():
         params["origin"] = origin
     return _addon.getLocalizedString(30227), f"RunPlugin({get_url(action='mark_watched', **params)})"
+
+
+def _can_reset_account_resume(progress, duration):
+    # The published web client only writes offsets. Do not use zero to unset
+    # an explicit watched flag or to silently erase a completed video's offset.
+    return (duration > 0 and progress.get("state") == "valid"
+            and progress.get("marked_as_watched") is False and (progress.get("offset") or 0) > 0
+            and not _account_watched(progress, duration))
+
+
+def _resume_reset_target(listing, instance, session, episode, video_id):
+    return sha256(json.dumps([listing, instance, session, episode, video_id]).encode()).hexdigest()
+
+
+def _resume_reset_confirmed(before, after):
+    if after.get("state") == "absent":
+        return True
+    if (after.get("state") != "valid" or after.get("offset") != 0
+            or after.get("marked_as_watched") is not False):
+        return False
+    if "updated_at" not in before:
+        return True
+    return ("updated_at" in after and datetime.fromisoformat(after["updated_at"].replace("Z", "+00:00"))
+            >= datetime.fromisoformat(before["updated_at"].replace("Z", "+00:00")))
+
+
+def _resume_reset_menu(item, progress, duration, episode, video_id, session, instance):
+    if not (session and session == _session_file_identity() and _can_reset_account_resume(progress, duration)):
+        return None
+    listing, video_id = _invoked_watched_listing(), _optional_uuid(video_id)
+    if not listing or not video_id:
+        return None
+    target = _resume_reset_target(listing, instance, session, episode, video_id)
+    item.setProperty(_RESUME_RESET_TARGET, target)
+    params = {} if episode is None else {"episode": episode}
+    url = get_url(action="reset_account_resume", id=video_id, target=target, **params)
+    return _addon.getLocalizedString(30236), f"RunPlugin({url})"
+
+
+def handle_reset_account_resume(params):
+    dialog = xbmcgui.Dialog()
+    message = 30235
+    try:
+        listing = _watched_listing_key(xbmc.getInfoLabel("Container.FolderPath"))
+        instance_label = f"Container.Property({_WATCHED_LIST_INSTANCE})"
+        instance = xbmc.getInfoLabel(instance_label)
+        window_id = xbmcgui.getCurrentWindowId()
+        session = _session_file_identity()
+        video_id = _optional_uuid(params.get("id"))
+        episode = _positive_int(params["episode"], "episode") if "episode" in params else None
+        target = _resume_reset_target(listing, instance, session, episode, video_id)
+
+        def same_session():
+            return session is not None and _account_progress_enabled() and session == _session_file_identity()
+
+        def same_listing():
+            return (window_id == xbmcgui.getCurrentWindowId() and instance == xbmc.getInfoLabel(instance_label)
+                    and listing == _watched_listing_key(xbmc.getInfoLabel("Container.FolderPath")))
+
+        def still_selected():
+            return (same_session() and same_listing()
+                    and target == xbmc.getInfoLabel(f"ListItem.Property({_RESUME_RESET_TARGET})"))
+
+        if not (listing and instance and video_id and target == params.get("target") and still_selected()):
+            raise ValueError("Invalid or stale resume reset target")
+        if not dialog.yesno(_plugin, _addon.getLocalizedString(30237)):
+            return False
+        with progress_operation(_PROGRESS_SYNC_FILE) as acquired:
+            if not acquired or xbmc.Player().isPlayingVideo():
+                message = 30234
+            elif still_selected():
+                sync = _account_progress_sync()
+                if sync is None:
+                    message = 30223
+                else:
+                    info = get_video_info(episode) if episode is not None else catalog_video_by_id(video_id)
+                    if not isinstance(info, dict) or _optional_uuid(info.get("id")) != video_id:
+                        raise ValueError("Video identity changed")
+                    duration = _non_negative_finite(info.get("source_length"), "duration")
+                    before = sync.prepare_playback(video_id, require_id=True)
+                    monitor = xbmc.Monitor()
+
+                    def can_write():
+                        return still_selected() and not xbmc.Player().isPlayingVideo() and not monitor.abortRequested()
+
+                    if _can_reset_account_resume(before, duration) and sync.reset_resume(video_id, can_write) == "synchronized":
+                        deadline = time.monotonic() + 4.5
+                        for attempt in range(2):
+                            after = sync.prepare_playback(video_id, require_id=True)
+                            if time.monotonic() >= deadline or not same_session() or not sync.is_active() or monitor.abortRequested():
+                                break
+                            if _resume_reset_confirmed(before, after):
+                                if same_listing():
+                                    with progress_operation(_PROGRESS_SYNC_FILE + ".watched-refresh") as refresh:
+                                        if refresh and same_session() and same_listing():
+                                            _refresh_watched_listing(window_id, instance, {
+                                                "listing": listing, "session": session, "id": video_id,
+                                                "episode": episode, "progress": after, "expires": time.monotonic() + 15,
+                                            })
+                                return True
+                            if (attempt or not _can_reset_account_resume(after, duration)
+                                    or time.monotonic() + 0.25 >= deadline or monitor.waitForAbort(0.25)
+                                    or not same_session()):
+                                break
+    except Exception as exc:
+        xbmc.log(f"[Gronkh.tv] Account resume reset failed ({type(exc).__name__})", xbmc.LOGWARNING)
+    dialog.notification(_plugin, _addon.getLocalizedString(message), xbmcgui.NOTIFICATION_WARNING)
+    return False
 
 
 def handle_mark_watched(params):

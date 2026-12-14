@@ -1065,6 +1065,7 @@ class RecordingListItem:
     def __init__(self, label=None, path=None):
         self.label = label
         self.context_menu = []
+        self.properties = {}
         self.tag = RecordingTag()
 
     def setLabel(self, label):
@@ -1080,7 +1081,7 @@ class RecordingListItem:
         return self.tag
 
     def setProperty(self, key, value):
-        pass
+        self.properties[key] = value
 
 
 def test_context_menu_preserves_resume_chapter_action_order_and_urls(
