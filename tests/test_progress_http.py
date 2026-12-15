@@ -11,6 +11,8 @@ from http.cookiejar import Cookie, CookieJar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import pytest
+
 LIB = Path(__file__).resolve().parents[1] / "resources" / "lib"
 if str(LIB) not in sys.path:
     sys.path.insert(0, str(LIB))
@@ -20,13 +22,15 @@ from account.session import GronkhTVSession
 from account.progress import ProgressClient
 from account.progress_sync import ProgressSync
 from account.sync_store import SyncStore
-from test_plugin_playback import plugin
+import test_plugin_playback as playback
 
 VIDEO = "b0b3d510-1da2-4bcb-9d6c-9d13d23b38b1"
+plugin = playback.plugin
 
 
-def test_two_clients_server_authority_and_durable_failed_post_over_real_http(tmp_path, monkeypatch, plugin):
-    state = {"offset": 75, "fail_post": False, "posts": [], "id": None}
+@pytest.fixture
+def progress_http(tmp_path, monkeypatch):
+    state = {"offset": 75.125, "fail_post": False, "posts": [], "id": None, "limit": None}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -57,7 +61,9 @@ def test_two_clients_server_authority_and_durable_failed_post_over_real_http(tmp
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             assert set(payload) == {"offset"}
             state["posts"].append(payload)
-            if state["fail_post"]:
+            if type(payload["offset"]) is not int or (state["limit"] and payload["offset"] > state["limit"]):
+                self.reply(422, {"message": "synthetic wire contract rejection"})
+            elif state["fail_post"]:
                 self.reply(503, {"message": "synthetic offline failure"})
             else:
                 state["offset"] = payload["offset"]
@@ -78,52 +84,106 @@ def test_two_clients_server_authority_and_durable_failed_post_over_real_http(tmp
         return ProgressSync(store, ProgressClient(session), "synthetic-account"), store
 
     try:
-        first, store = client("first")
-        second, _ = client("second")
-        assert first.prepare_playback(VIDEO)["offset"] == 75
-        assert first.record_position(VIDEO, 150.125, 300, event="stop") == "synchronized"
-        assert second.prepare_playback(VIDEO)["offset"] == 150.125
-        state["fail_post"] = True
-        assert first.record_position(VIDEO, 2.125, 300, event="stop") == "pending"
-        assert store.pending("synthetic-account", VIDEO)["offset"] == 2.125
-        # Even the originating client must read the server, not its pending POST.
-        assert first.prepare_playback(VIDEO)["offset"] == 150.125
-        state["fail_post"] = False
-        reopened, reopened_store = client("first")
-        assert reopened.flush(VIDEO) == "synchronized"
-        assert reopened_store.pending("synthetic-account", VIDEO) is None
-        assert second.prepare_playback(VIDEO)["offset"] == 2.125
-        # Explicit user action through the real Kodi route and HTTP adapters;
-        # the synthetic backend keeps marked_as_watched=False throughout.
-        monkeypatch.setattr(plugin, "_account_progress_enabled", lambda: True)
-        monkeypatch.setattr(plugin, "_account_progress_sync", lambda: first)
-        monkeypatch.setattr(plugin, "_session_file_identity", lambda: (1, 2, 3, 4))
-        monkeypatch.setattr(plugin, "get_video_info", lambda ep: {"id": VIDEO, "source_length": 300})
-        assert plugin.handle_mark_watched({"episode": "1105"}) is True
-        assert plugin._account_watched(second.prepare_playback(VIDEO), 300) is True
-        monkeypatch.setattr(plugin.xbmcgui.Dialog, "yesno", lambda *a, **k: True, raising=False)
-        monkeypatch.setattr(plugin.xbmc, "Player", lambda: type("Stopped", (), {"isPlayingVideo": lambda self: False})())
-        monkeypatch.setattr(plugin, "remove_record", lambda *a: True)
-        monkeypatch.setattr(plugin, "clear_watched", lambda *a: True)
-        assert plugin.handle_reset_resume({"episode": "1105"}) is True
-        assert first.prepare_playback(VIDEO)["offset"] == 0
-        assert plugin._account_watched(first.prepare_playback(VIDEO), 300) is False
-        assert state["posts"] == [
-            {"offset": 150.125}, {"offset": 2.125}, {"offset": 2.125}, {"offset": 300}, {"offset": 0},
-        ]
-        # A destructive action needs an explicit, matching identity on readback.
-        assert second.prepare_playback(VIDEO, require_id=True)["state"] == "unavailable"
-        state["id"] = "a0b3d510-1da2-4bcb-9d6c-9d13d23b38b1"
-        assert second.prepare_playback(VIDEO, require_id=True)["state"] == "unavailable"
-        state["id"] = VIDEO
-        state["offset"] = 75
-        assert first.prepare_playback(VIDEO, require_id=True)["offset"] == 75
-        assert first.reset_resume(VIDEO, lambda: True) == "synchronized"
-        assert second.prepare_playback(VIDEO, require_id=True) == {
-            "state": "valid", "offset": 0, "marked_as_watched": False,
-        }
-        assert state["posts"][5:] == [{"offset": 0}]
+        yield state, client
     finally:
         server.shutdown()
         server.server_close()
         thread.join(2)
+
+
+@pytest.mark.parametrize("position,duration,expected,fail_post,queued", [
+    (4082.005, 4082, 4082, False, None),
+    (4082.005, 4082, 4082, True, 4082.005),
+    (4082.75, 4082, 4082, True, 4082.0),
+    (4082.75, 0, 4083, False, None),
+    (150.5, 4082, 151, True, 150.5),
+])
+def test_playback_monitor_posts_catalog_bounded_sample_over_http(
+    plugin, monkeypatch, progress_http, position, duration, expected, fail_post, queued,
+):
+    state, client = progress_http
+    state.update(limit=duration, fail_post=fail_post)
+    sync, store = client("playback")
+    monitor = playback.PlaybackMonitor(2)
+    # Kodi's media duration is deliberately different from the catalog's cap.
+    media_duration = 4084 if duration else 4082
+    player = playback.PlaybackPlayer(monitor, [(position - 1, media_duration), (position, media_duration)])
+    monkeypatch.setattr(plugin, "_PROGRESS_SYNC_FILE", store.path)
+    monkeypatch.setattr(plugin, "_account_progress_sync", lambda: sync)
+    monkeypatch.setattr(plugin, "get_video_info", lambda _: {"id": VIDEO, "source_length": duration})
+    monkeypatch.setattr(plugin, "_configure_authenticated_playback", lambda *a: False)
+    monkeypatch.setattr(plugin.xbmc, "Monitor", lambda: monitor)
+    monkeypatch.setattr(plugin.xbmc, "Player", lambda: player)
+    monkeypatch.setattr(plugin.xbmcgui, "ListItem", lambda **kw: playback.RecordingListItem())
+    monkeypatch.setattr(plugin.xbmcplugin, "setResolvedUrl", lambda *a, **kw: None, raising=False)
+    refreshes = []
+    monkeypatch.setattr(plugin.xbmc, "executebuiltin", lambda cmd: refreshes.append(cmd))
+
+    plugin.play_video("https://media.invalid/playlist", 1105)
+
+    assert state["posts"] == [{"offset": expected}]
+    assert type(state["posts"][0]["offset"]) is int
+    if fail_post:
+        assert refreshes == []
+        assert state["offset"] == 75.125
+        reopened, reopened_store = client("playback")
+        record = reopened_store.pending("synthetic-account", VIDEO)
+        assert type(record["offset"]) is float and record["offset"] == queued
+        state["fail_post"] = False
+        assert reopened.flush(VIDEO) == "synchronized"
+        assert reopened_store.pending("synthetic-account", VIDEO) is None
+        assert state["posts"] == [{"offset": expected}, {"offset": expected}]
+        assert type(state["posts"][1]["offset"]) is int
+    else:
+        assert refreshes == ["Container.Refresh"]
+        assert store.pending("synthetic-account", VIDEO) is None
+    assert sync.prepare_playback(VIDEO)["offset"] == expected
+
+
+def test_two_clients_server_authority_and_durable_failed_post_over_real_http(progress_http, monkeypatch, plugin):
+    state, client = progress_http
+    first, store = client("first")
+    second, _ = client("second")
+    assert first.prepare_playback(VIDEO)["offset"] == 75.125
+    assert first.record_position(VIDEO, 150.125, 300, event="stop") == "synchronized"
+    assert second.prepare_playback(VIDEO)["offset"] == 150
+    state["fail_post"] = True
+    assert first.record_position(VIDEO, 2.125, 300, event="stop") == "pending"
+    assert store.pending("synthetic-account", VIDEO)["offset"] == 2.125
+    # Even the originating client must read the server, not its pending POST.
+    assert first.prepare_playback(VIDEO)["offset"] == 150
+    state["fail_post"] = False
+    reopened, reopened_store = client("first")
+    assert reopened.flush(VIDEO) == "synchronized"
+    assert reopened_store.pending("synthetic-account", VIDEO) is None
+    assert second.prepare_playback(VIDEO)["offset"] == 2
+    # Explicit user action through the real Kodi route and HTTP adapters;
+    # the synthetic backend keeps marked_as_watched=False throughout.
+    monkeypatch.setattr(plugin, "_account_progress_enabled", lambda: True)
+    monkeypatch.setattr(plugin, "_account_progress_sync", lambda: first)
+    monkeypatch.setattr(plugin, "_session_file_identity", lambda: (1, 2, 3, 4))
+    monkeypatch.setattr(plugin, "get_video_info", lambda ep: {"id": VIDEO, "source_length": 300})
+    assert plugin.handle_mark_watched({"episode": "1105"}) is True
+    assert plugin._account_watched(second.prepare_playback(VIDEO), 300) is True
+    monkeypatch.setattr(plugin.xbmcgui.Dialog, "yesno", lambda *a, **k: True, raising=False)
+    monkeypatch.setattr(plugin.xbmc, "Player", lambda: type("Stopped", (), {"isPlayingVideo": lambda self: False})())
+    monkeypatch.setattr(plugin, "remove_record", lambda *a: True)
+    monkeypatch.setattr(plugin, "clear_watched", lambda *a: True)
+    assert plugin.handle_reset_resume({"episode": "1105"}) is True
+    assert first.prepare_playback(VIDEO)["offset"] == 0
+    assert plugin._account_watched(first.prepare_playback(VIDEO), 300) is False
+    assert state["posts"] == [
+        {"offset": 150}, {"offset": 2}, {"offset": 2}, {"offset": 300}, {"offset": 0},
+    ]
+    # A destructive action needs an explicit, matching identity on readback.
+    assert second.prepare_playback(VIDEO, require_id=True)["state"] == "unavailable"
+    state["id"] = "a0b3d510-1da2-4bcb-9d6c-9d13d23b38b1"
+    assert second.prepare_playback(VIDEO, require_id=True)["state"] == "unavailable"
+    state["id"] = VIDEO
+    state["offset"] = 75
+    assert first.prepare_playback(VIDEO, require_id=True)["offset"] == 75
+    assert first.reset_resume(VIDEO, lambda: True) == "synchronized"
+    assert second.prepare_playback(VIDEO, require_id=True) == {
+        "state": "valid", "offset": 0, "marked_as_watched": False,
+    }
+    assert state["posts"][5:] == [{"offset": 0}]

@@ -2,8 +2,8 @@
 
 import threading
 
-from account.progress import _offset
 from account.operation_lock import progress_operation
+from account.progress import _offset, _wire_seconds
 from account.session import AuthenticationError, RateLimitError, ValidationError
 
 
@@ -42,6 +42,9 @@ class ProgressSync:
         if event not in {"pause", "stop", "end"}:
             return "ignored"
         offset = _offset(offset)
+        # Keep the original sample in the queue unless its POST would exceed the catalog bound.
+        if duration > 0 and _wire_seconds(offset) > duration:
+            offset = duration
         return self._write_or_queue(video_id, offset)
 
     def mark_watched(self, video_id, duration):

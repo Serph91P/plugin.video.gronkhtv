@@ -1245,19 +1245,20 @@ def test_videothek_progress_roundtrip_two_clients(plugin, kodi, monkeypatch, tmp
         plugin.router(f'action=videothek_play&id={A.upper()}')
     assert kodi.playback[-1][0] is True
     assert provider.posts() == [
-        ('alice', 'POST', f'/watched/progress/{A}', {'offset': 61.25}),
-        ('alice', 'POST', f'/watched/progress/{A}', {'offset': 70.75}),
+        ('alice', 'POST', f'/watched/progress/{A}', {'offset': 61}),
+        ('alice', 'POST', f'/watched/progress/{A}', {'offset': 71}),
     ]
+    assert all(type(payload['offset']) is int for _, _, _, payload in provider.posts())
     provider.connect(tmp_path / 'client-b')
     plugin.router('action=videothek_videos')
     first, second = [item for _, item, folder in kodi.items if not folder]
-    assert first.resume == (70.75, 300)
+    assert first.resume == (71, 300)
     assert first.playcount == 0
     assert 'resume' not in vars(second)
     assert 'playcount' not in vars(second)
     playback_samples(plugin, kodi, monkeypatch, (None, 0, 1), [])
     plugin.router(f'action=videothek_play&id={A}')
-    assert kodi.playback[-1][1].resume == (70.75, 300)
+    assert kodi.playback[-1][1].resume == (71, 300)
     assert len(provider.posts()) == 2
 
 
@@ -1591,7 +1592,7 @@ def test_videothek_failed_write_is_queued_only_for_playing_account(plugin, kodi,
     provider.state.offline = False
     playback_samples(plugin, kodi, monkeypatch, (None, 0, 1), [(path, 22.5, 1)])
     plugin.router(f'action=videothek_play&id={A}')
-    assert provider.posts()[-1] == ('bob', 'POST', f'/watched/progress/{A}', {'offset': 22.5})
+    assert provider.posts()[-1] == ('bob', 'POST', f'/watched/progress/{A}', {'offset': 23})
     assert store.pending('alice', A)['offset'] == 40.25
     assert not store.pending_uploads('bob')
 

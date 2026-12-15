@@ -533,23 +533,23 @@ def _listing_account_progress(videos, timeout_seconds=2.25, maximum_reads=None, 
 
 
 def _playback_sync_context(episode):
-    """Return the immutable sync queue and backend identifier for one play."""
+    """Return the bound sync queue, backend identifier and catalog duration."""
     progress_sync = _account_progress_sync()
     if progress_sync is None:
-        return None, None
+        return None, None, 0
     try:
         info = get_video_info(episode)
     except Exception as exc:
         xbmc.log(f"[Gronkh.tv] Could not resolve backend video for sync: {exc}", xbmc.LOGWARNING)
-        return None, None
-    video_id = info.get("id") if isinstance(info, dict) else None
-    return progress_sync, video_id
+        return None, None, 0
+    info = info if isinstance(info, dict) else {}
+    return progress_sync, info.get("id"), info.get("source_length", 0)
 
 
-def _monitor_episode(episode, progress_sync, video_id):
+def _monitor_episode(episode, progress_sync, video_id, duration):
     """Keep guest playback on its legacy monitor call shape."""
     if progress_sync is not None and video_id:
-        return monitor_playback(episode, progress_sync=progress_sync, video_id=video_id)
+        return monitor_playback(episode, progress_sync=progress_sync, video_id=video_id, provider_duration=duration)
     return monitor_playback(episode)
 
 
@@ -1239,17 +1239,19 @@ def play_video(path, episode, start_offset=0, *, context=None, expected_id=None)
     xbmcplugin.setResolvedUrl(_HANDLE, True, listitem=play_item)
 
     if not context:
-        monitor_playback(episode, progress_sync=progress_sync, video_id=backend_video_id)
+        monitor_playback(episode, progress_sync=progress_sync, video_id=backend_video_id,
+                         provider_duration=video_length)
     if watcher is not None:
         monitor_playback(episode, progress_sync=progress_sync, video_id=backend_video_id,
+                         provider_duration=video_length,
                          media_matches=lambda _player: watcher.owns_item())
         _offer_successor(watcher, expected_id, context, None, session_identity)
 
 
 def monitor_playback(
-    episode, progress_sync=None, video_id=None, generation=None, *, media_matches=None
+    episode, progress_sync=None, video_id=None, generation=None, *, media_matches=None, provider_duration=0
 ):
-    args = (episode, progress_sync, video_id, generation, media_matches)
+    args = (episode, progress_sync, video_id, generation, media_matches, provider_duration)
     if progress_sync is not None or _account_progress_enabled():
         while True:
             with progress_operation(_PROGRESS_SYNC_FILE) as acquired:
@@ -1261,7 +1263,7 @@ def monitor_playback(
 
 
 def _monitor_playback(
-    episode, progress_sync=None, video_id=None, generation=None, media_matches=None
+    episode, progress_sync=None, video_id=None, generation=None, media_matches=None, provider_duration=0
 ):
     """Überwacht die Wiedergabe und speichert Fortschritt."""
     global _PLAYBACK_GENERATION
@@ -1340,7 +1342,7 @@ def _monitor_playback(
                     state = progress_sync.record_position(
                         video_id,
                         latest["position"],
-                        latest["duration"],
+                        provider_duration,
                         event=event,
                     )
                     if state == "synchronized" and media_matches is not None:
@@ -1364,7 +1366,7 @@ def _monitor_playback(
                     state = progress_sync.record_position(
                         video_id,
                         latest["position"],
-                        latest["duration"],
+                        provider_duration,
                         event="stop",
                     )
                     if state == "synchronized":
@@ -1508,13 +1510,13 @@ def jump_to_chapter(params):
         xbmc.LOGINFO,
     )
     player = xbmc.Player()
-    progress_sync, video_id = _playback_sync_context(episode)
+    progress_sync, video_id, duration = _playback_sync_context(episode)
     url = get_playlist_url(episode)
     xbmc.log(f"[Gronkh.tv] Starting playback of {url}", xbmc.LOGINFO)
     _play_direct(url, player)
 
     if _seek_to_offset(player, offset, expected_path=url):
-        _monitor_episode(episode, progress_sync, video_id)
+        _monitor_episode(episode, progress_sync, video_id, duration)
         return True
     _stop_failed_playback(player)
     _report_seek_failure("Kapitelsprung fehlgeschlagen")
@@ -1932,7 +1934,8 @@ def _videothek_play(params):
             watcher = watch_end(xbmc.Player, item) if context or (video["series_id"] and video["season_id"]) else None
             xbmcplugin.setResolvedUrl(_HANDLE, True, listitem=item)
             if progress_sync is not None and not already_playing:
-                monitor_playback(None, progress_sync=progress_sync, video_id=video_id, media_matches=media_matches)
+                monitor_playback(None, progress_sync=progress_sync, video_id=video_id,
+                                 media_matches=media_matches, provider_duration=duration)
             if watcher is not None:
                 _offer_successor(watcher, video_id, context, video, identity)
             return
@@ -2167,10 +2170,8 @@ def handle_list_game_videos(params):
 def handle_play_resume(params):
     """Video an gespeicherter Position fortsetzen"""
     episode = _positive_int(params.get("episode"), "episode")
-    progress_sync, video_id = _playback_sync_context(episode)
+    progress_sync, video_id, duration = _playback_sync_context(episode)
     if progress_sync is not None and video_id:
-        info = get_video_info(episode)
-        duration = info.get("source_length", 0) if isinstance(info, dict) else 0
         resume_point = _account_resume_offset(progress_sync, video_id, 0, duration=duration)
     elif _account_progress_enabled():
         _report_seek_failure("Kontofortschritt nicht verfügbar")
@@ -2182,7 +2183,7 @@ def handle_play_resume(params):
     player = _play_direct(url)
 
     if resume_point == 0 or _seek_to_offset(player, resume_point, expected_path=url):
-        _monitor_episode(episode, progress_sync, video_id)
+        _monitor_episode(episode, progress_sync, video_id, duration)
         return True
     _stop_failed_playback(player)
     _report_seek_failure("Fortsetzen fehlgeschlagen")
@@ -2492,8 +2493,8 @@ def handle_play_from_start(params):
 
     url = get_playlist_url(episode)
     _play_direct(url)
-    progress_sync, video_id = _playback_sync_context(episode)
-    _monitor_episode(episode, progress_sync, video_id)
+    progress_sync, video_id, duration = _playback_sync_context(episode)
+    _monitor_episode(episode, progress_sync, video_id, duration)
 
 
 def seconds_to_time(s):

@@ -58,7 +58,7 @@ class ProgressClient:
         return self._session.request_json(
             f"/watched/progress/{video_id}",
             method="POST",
-            payload={"offset": offset},
+            payload={"offset": _wire_seconds(offset)},
             timeout=self._timeout,
         )
 
@@ -76,6 +76,12 @@ def _offset(value):
     if not math.isfinite(value) or value < 0:
         raise ValueError("offset must be finite non-negative seconds")
     return value
+
+
+def _wire_seconds(offset):
+    # Match the web player: half seconds round up, not to the nearest even second.
+    whole = int(offset)
+    return whole + (offset - whole >= 0.5)
 
 
 def _optional_string(value):

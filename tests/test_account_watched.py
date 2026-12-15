@@ -424,15 +424,14 @@ def test_explicit_resume_rechecks_completion_when_server_advanced_after_listing(
         "state": "valid", "offset": 300, "marked_as_watched": False,
     })
     monitor_calls = []
-    monkeypatch.setattr(plugin, "_playback_sync_context", lambda ep: (sync, VIDEO))
-    monkeypatch.setattr(plugin, "get_video_info", lambda ep: {"id": VIDEO, "source_length": 300})
+    monkeypatch.setattr(plugin, "_playback_sync_context", lambda ep: (sync, VIDEO, 300))
     monkeypatch.setattr(plugin.xbmc, "Monitor", lambda: types.SimpleNamespace(abortRequested=lambda: False))
     monkeypatch.setattr(plugin, "get_playlist_url", lambda ep: "https://media/synthetic")
     monkeypatch.setattr(plugin, "_play_direct", lambda url: object())
     monkeypatch.setattr(plugin, "_seek_to_offset", lambda *a, **kw: pytest.fail("completed account stream resumed at its end"))
     monkeypatch.setattr(plugin, "_monitor_episode", lambda *a: monitor_calls.append(a))
     assert plugin.handle_play_resume({"episode": "1105"}) is True
-    assert monitor_calls == [(1105, sync, VIDEO)]
+    assert monitor_calls == [(1105, sync, VIDEO, 300)]
 
 
 def test_automatic_playback_end_does_not_invent_stream_end(action):

@@ -1771,10 +1771,10 @@ def test_monitor_posts_the_latest_actual_account_position_on_stop(plugin, monkey
     monkeypatch.setattr(plugin.time, "monotonic", lambda: monitor.now)
     monkeypatch.setattr(plugin, "save_resume_point", lambda *args: True)
 
-    plugin.monitor_playback(1105, progress_sync=Sync(), video_id="backend-video")
+    plugin.monitor_playback(1105, progress_sync=Sync(), video_id="backend-video", provider_duration=290)
 
     assert calls == [
-        ("backend-video", 100.0, 300.0, "stop"),
+        ("backend-video", 100.0, 290, "stop"),
     ]
 
 
@@ -1908,7 +1908,10 @@ def test_explicit_playback_paths_bind_account_sync_and_backend_video_id(
     sync = object()
     monkeypatch.setattr(plugin.xbmc, "Player", lambda: player)
     monkeypatch.setattr(plugin, "get_playlist_url", lambda episode: "https://media/playlist")
-    monkeypatch.setattr(plugin, "get_video_info", lambda episode: {"id": "backend-video"})
+    lookups = []
+    monkeypatch.setattr(plugin, "get_video_info", lambda ep: lookups.append(ep) or {
+        "id": "backend-video", "source_length": 300,
+    })
     monkeypatch.setattr(plugin, "_account_progress_sync", lambda: sync)
     monkeypatch.setattr(plugin, "_account_progress_enabled", lambda: True)
     monkeypatch.setattr(plugin, "_play_direct", lambda *args: player)
@@ -1925,8 +1928,9 @@ def test_explicit_playback_paths_bind_account_sync_and_backend_video_id(
 
     getattr(plugin, handler)(params)
 
+    assert lookups == [1105]
     assert monitor_calls == [
-        ((1105,), {"progress_sync": sync, "video_id": "backend-video"})
+        ((1105,), {"progress_sync": sync, "video_id": "backend-video", "provider_duration": 300})
     ]
 
 

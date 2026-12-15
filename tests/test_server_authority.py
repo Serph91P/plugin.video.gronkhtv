@@ -48,8 +48,7 @@ def test_resume_context_action_ignores_existing_private_offset(plugin, monkeypat
     sync = object()
     calls = []
     monkeypatch.setattr(plugin, "get_resume_record", lambda *a, **kw: {"position": 2, "duration": 300})
-    monkeypatch.setattr(plugin, "_playback_sync_context", lambda ep: (sync, "backend-id"))
-    monkeypatch.setattr(plugin, "get_video_info", lambda ep: {"id": "backend-id", "source_length": 300})
+    monkeypatch.setattr(plugin, "_playback_sync_context", lambda ep: (sync, "backend-id", 300))
     monkeypatch.setattr(plugin, "_account_resume_offset", lambda *a, **kw: 75)
     monkeypatch.setattr(plugin, "get_playlist_url", lambda ep: "https://media/playlist")
     monkeypatch.setattr(plugin, "_play_direct", lambda url: object())
@@ -62,7 +61,7 @@ def test_resume_context_action_ignores_existing_private_offset(plugin, monkeypat
 def test_resume_get_failure_never_falls_back_to_local_offset(plugin, monkeypatch):
     monkeypatch.setattr(plugin, "_account_progress_enabled", lambda: True, raising=False)
     monkeypatch.setattr(plugin, "get_resume_record", lambda *a, **kw: {"position": 75, "duration": 300})
-    monkeypatch.setattr(plugin, "_playback_sync_context", lambda ep: (None, None))
+    monkeypatch.setattr(plugin, "_playback_sync_context", lambda ep: (None, None, 0))
     monkeypatch.setattr(plugin, "_report_seek_failure", lambda message: None)
     monkeypatch.setattr(plugin, "_play_direct", lambda *a: pytest.fail("private fallback started playback"))
     assert plugin.handle_play_resume({"episode": "1105"}) is False
@@ -116,14 +115,14 @@ def test_account_restart_is_playback_only_and_does_not_reset_private_or_server_s
     calls = []
     sync = object()
     monkeypatch.setattr(plugin, "_account_progress_enabled", lambda: True)
-    monkeypatch.setattr(plugin, "_playback_sync_context", lambda ep: (sync, "backend-id"))
+    monkeypatch.setattr(plugin, "_playback_sync_context", lambda ep: (sync, "backend-id", 300))
     monkeypatch.setattr(plugin, "remove_record", lambda *a: pytest.fail("account restart removed private state"))
     monkeypatch.setattr(plugin, "clear_watched", lambda *a: pytest.fail("account restart reset local watched"))
     monkeypatch.setattr(plugin, "get_playlist_url", lambda ep: "https://media/playlist")
     monkeypatch.setattr(plugin, "_play_direct", lambda url: calls.append(("play", url)))
     monkeypatch.setattr(plugin, "_monitor_episode", lambda *a: calls.append(("monitor", a)))
     plugin.handle_play_from_start({"episode": "1105"})
-    assert calls == [("play", "https://media/playlist"), ("monitor", (1105, sync, "backend-id"))]
+    assert calls == [("play", "https://media/playlist"), ("monitor", (1105, sync, "backend-id", 300))]
 
 
 def test_pause_posts_once_and_stop_waits_for_latest_position_without_private_save(plugin, monkeypatch):
