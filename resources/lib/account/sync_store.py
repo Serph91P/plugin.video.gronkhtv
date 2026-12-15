@@ -7,7 +7,6 @@ from uuid import uuid4
 
 from account.progress import _offset
 
-
 # Keep the queue schema and CAS identity; only new uploads have known retry provenance.
 RETRY_UPLOAD_PREFIX = "int-v1:"
 
