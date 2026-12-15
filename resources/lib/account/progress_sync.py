@@ -81,9 +81,8 @@ class ProgressSync:
             previous = self._store.pending(self._account_id, video_id)
             state = self._post(video_id, offset)
             if state == "invalid":
-                # The rejected sample supersedes the older one, but neither should be retried.
-                if self._is_active():
-                    self._store.remove(previous)
+                # The rejected sample supersedes the older one even after logout.
+                self._store.remove(previous)
                 return state
             if state != "synchronized":
                 self._store.enqueue(self._account_id, video_id, offset)
@@ -104,7 +103,8 @@ class ProgressSync:
             if not record["upload_id"].startswith(RETRY_UPLOAD_PREFIX):
                 return "synchronized" if self._store.remove(record) else "pending"
             state = self._post(video_id, record["offset"])
-            if state == "invalid" and self._is_active():
+            if state == "invalid":
+                # Retire only the rejected upload, even if its session ended in flight.
                 self._store.remove(record)
             if state != "synchronized":
                 return state

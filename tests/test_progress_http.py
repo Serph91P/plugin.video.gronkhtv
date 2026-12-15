@@ -11,6 +11,7 @@ import threading
 from http.cookiejar import Cookie, CookieJar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.error import HTTPError
 
 import pytest
 
@@ -187,6 +188,81 @@ def test_confirmed_422_is_not_retried_after_reopen(progress_http, reject_on_retr
     assert reopened.prepare_playback(VIDEO)["offset"] == 1500
     assert reopened_store.pending("synthetic-account", VIDEO) is None
     assert state["posts"] == [{"offset": 4082}] * (2 if reject_on_retry else 1)
+
+
+@pytest.mark.parametrize("retry", [True, False], ids=["retry", "direct"])
+@pytest.mark.parametrize("transition", ["none", "logout", "switch_with_replacement"])
+def test_confirmed_422_retires_only_old_upload_after_session_change(
+    progress_http, plugin, tmp_path, monkeypatch, retry, transition,
+):
+    state, client = progress_http
+    seed, store = client("switch")
+    cookie_file = tmp_path / "binding.cookie"
+    cookie_file.touch()
+    monkeypatch.setattr(plugin, "_ACCOUNT_COOKIE_FILE", str(cookie_file))
+    monkeypatch.setattr(plugin, "_PROGRESS_SYNC_FILE", store.path)
+    monkeypatch.setattr(plugin, "_setting_enabled", lambda *_: True)
+    session = seed._api._session
+    account = "synthetic-account"
+    other_account = "other-synthetic-account"
+    sync = plugin._bound_progress_sync(session, {"id": account}, plugin._session_file_identity())
+    assert sync is not None and sync.is_active()
+    state.update(offset=1500, limit=4082, fail_post=True)
+    assert sync.record_position(VIDEO, 4082.005, event="stop") == "pending"
+    original = store.pending(account, VIDEO)
+    assert original["offset"] == 4082.005
+    foreign = store.enqueue(other_account, VIDEO, 123.5)
+    state.update(limit=4081, fail_post=False)
+    observed_422 = []
+    remote_open = session.opener.open
+    replacement = None
+
+    def transition_before_delivering_response(request, *args, **kwargs):
+        nonlocal replacement
+        try:
+            return remote_open(request, *args, **kwargs)
+        except HTTPError as response:
+            if response.code == 422 and request.get_method() == "POST":
+                assert sync.is_active()
+                if transition != "none":
+                    GronkhTVSession(cookie_file).logout()
+                    assert not sync.is_active()
+                if transition == "switch_with_replacement":
+                    # Interleave a second writer's same-value replacement before cleanup.
+                    replacement = SyncStore(store.path).enqueue(account, VIDEO, original["offset"])
+                    assert replacement["upload_id"] != original["upload_id"]
+                    cookie_file.write_text("new synthetic binding", encoding="utf-8")
+                    assert plugin._bound_progress_sync(
+                        session, {"id": other_account}, plugin._session_file_identity(),
+                    ).is_active()
+                    assert not sync.is_active()
+                observed_422.append(response.code)
+            raise
+
+    monkeypatch.setattr(session.opener, "open", transition_before_delivering_response)
+    result = sync.flush(VIDEO) if retry else sync.record_position(VIDEO, 4082.005, event="stop")
+    assert result == "invalid"
+    assert observed_422 == [422]
+    assert store.pending(other_account, VIDEO) == foreign
+
+    if transition == "switch_with_replacement":
+        assert replacement is not None and store.pending(account, VIDEO) == replacement
+        assert state["posts"] == [{"offset": 4082}, {"offset": 4082}]
+    else:
+        # A later stop on the same account normally drains outstanding retries.
+        state["limit"] = 4082
+        cookie_file.touch()
+        next_seed, reopened = client("switch")
+        resumed = plugin._bound_progress_sync(
+            next_seed._api._session, {"id": account}, plugin._session_file_identity(),
+        )
+        assert resumed is not None and resumed.prepare_playback(VIDEO)["offset"] == 1500
+        assert resumed.record_position(OTHER_VIDEO, 25, event="stop") == "synchronized"
+        resumed.flush_pending(exclude_video_id=OTHER_VIDEO)
+        assert resumed.prepare_playback(VIDEO)["offset"] == 1500
+        assert state["posts"] == [{"offset": 4082}, {"offset": 4082}, {"offset": 25}]
+        assert reopened.pending(account, VIDEO) is None
+        assert reopened.pending(other_account, VIDEO) == foreign
 
 
 def test_two_clients_server_authority_and_durable_failed_post_over_real_http(progress_http, monkeypatch, plugin):
