@@ -5,6 +5,7 @@ import threading
 from account.operation_lock import progress_operation
 from account.progress import _offset, _wire_seconds
 from account.session import AuthenticationError, RateLimitError, ValidationError
+from account.sync_store import RETRY_UPLOAD_PREFIX
 
 
 class ProgressSync:
@@ -79,6 +80,11 @@ class ProgressSync:
                 return "pending"
             previous = self._store.pending(self._account_id, video_id)
             state = self._post(video_id, offset)
+            if state == "invalid":
+                # The rejected sample supersedes the older one, but neither should be retried.
+                if self._is_active():
+                    self._store.remove(previous)
+                return state
             if state != "synchronized":
                 self._store.enqueue(self._account_id, video_id, offset)
                 return state
@@ -91,7 +97,15 @@ class ProgressSync:
             record = self._store.pending(self._account_id, video_id)
             if record is None:
                 return "synchronized"
+            if not self._is_active():
+                return "authentication_required"
+            # Legacy rows cannot distinguish rejected writes from transient failures.
+            # Retire them only as the normal retry path encounters them, without a POST.
+            if not record["upload_id"].startswith(RETRY_UPLOAD_PREFIX):
+                return "synchronized" if self._store.remove(record) else "pending"
             state = self._post(video_id, record["offset"])
+            if state == "invalid" and self._is_active():
+                self._store.remove(record)
             if state != "synchronized":
                 return state
             return "synchronized" if self._store.remove(record) else "pending"

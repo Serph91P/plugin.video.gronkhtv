@@ -5,6 +5,7 @@ for undocumented completion behavior of the real GronkhTV backend.
 """
 
 import json
+import sqlite3
 import sys
 import threading
 from http.cookiejar import Cookie, CookieJar
@@ -25,6 +26,7 @@ from account.sync_store import SyncStore
 import test_plugin_playback as playback
 
 VIDEO = "b0b3d510-1da2-4bcb-9d6c-9d13d23b38b1"
+OTHER_VIDEO = "d0b3d510-1da2-4bcb-9d6c-9d13d23b38b1"
 plugin = playback.plugin
 
 
@@ -56,7 +58,7 @@ def progress_http(tmp_path, monkeypatch):
                 self.reply(404, {})
 
         def do_POST(self):
-            assert self.path == f"/v3/watched/progress/{VIDEO}"
+            assert self.path in {f"/v3/watched/progress/{video}" for video in (VIDEO, OTHER_VIDEO)}
             assert self.headers.get("X-XSRF-TOKEN") == "synthetic-csrf"
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             assert set(payload) == {"offset"}
@@ -66,7 +68,8 @@ def progress_http(tmp_path, monkeypatch):
             elif state["fail_post"]:
                 self.reply(503, {"message": "synthetic offline failure"})
             else:
-                state["offset"] = payload["offset"]
+                if self.path.endswith(VIDEO):
+                    state["offset"] = payload["offset"]
                 self.reply(200, {"data": {}})
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -138,6 +141,52 @@ def test_playback_monitor_posts_catalog_bounded_sample_over_http(
         assert refreshes == ["Container.Refresh"]
         assert store.pending("synthetic-account", VIDEO) is None
     assert sync.prepare_playback(VIDEO)["offset"] == expected
+
+
+@pytest.mark.parametrize("legacy_offset", [4082.005, 4082.0])
+def test_upgrade_does_not_post_legacy_upload_over_newer_server_progress(progress_http, legacy_offset):
+    state, client = progress_http
+    state.update(offset=1500, limit=4082)
+    _, store = client("upgrade")
+    # Old schema: a plain UUID and a REAL, with no way to tell 422 from 503.
+    with sqlite3.connect(store.path) as db:
+        db.execute("INSERT INTO pending_uploads VALUES (?, ?, ?, ?)",
+                   ("synthetic-account", VIDEO, legacy_offset, "7b03d510-1da2-4bcb-9d6c-9d13d23b38b1"))
+        assert db.execute("SELECT offset, typeof(offset) FROM pending_uploads").fetchone() == (legacy_offset, "real")
+
+    sync, reopened = client("upgrade")
+    assert sync.prepare_playback(VIDEO)["offset"] == 1500
+    assert reopened.pending("synthetic-account", VIDEO)["offset"] == legacy_offset
+    assert sync.record_position(OTHER_VIDEO, 25, event="stop") == "synchronized"
+    sync.flush_pending(exclude_video_id=OTHER_VIDEO)
+
+    assert sync.prepare_playback(VIDEO)["offset"] == 1500
+    assert state["posts"] == [{"offset": 25}]
+    assert reopened.pending("synthetic-account", VIDEO) is None
+
+
+@pytest.mark.parametrize("reject_on_retry", [False, True])
+def test_confirmed_422_is_not_retried_after_reopen(progress_http, reject_on_retry):
+    state, client = progress_http
+    sync, store = client("rejected")
+    if reject_on_retry:
+        state["fail_post"] = True
+        assert sync.record_position(VIDEO, 4082.005, event="stop") == "pending"
+        assert store.pending("synthetic-account", VIDEO)["offset"] == 4082.005
+        state["fail_post"] = False
+    state["limit"] = 4081
+    if reject_on_retry:
+        assert sync.flush(VIDEO) == "invalid"
+    else:
+        assert sync.record_position(VIDEO, 4082.005, event="stop") == "invalid"
+
+    # Later acceptance of the same wire value must not resurrect a rejected write.
+    state.update(limit=4082, offset=1500)
+    reopened, reopened_store = client("rejected")
+    reopened.flush_pending()
+    assert reopened.prepare_playback(VIDEO)["offset"] == 1500
+    assert reopened_store.pending("synthetic-account", VIDEO) is None
+    assert state["posts"] == [{"offset": 4082}] * (2 if reject_on_retry else 1)
 
 
 def test_two_clients_server_authority_and_durable_failed_post_over_real_http(progress_http, monkeypatch, plugin):

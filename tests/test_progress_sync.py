@@ -9,7 +9,7 @@ if str(LIB) not in sys.path:
 
 from account.progress import RemoteProgress
 from account.progress_sync import ProgressSync
-from account.session import AuthenticationError, RateLimitError, ValidationError
+from account.session import AuthenticationError, RateLimitError
 from account.sync_store import SyncStore
 
 
@@ -69,9 +69,8 @@ def test_sampling_does_not_write_or_enqueue(tmp_path, event):
     (RuntimeError("offline"), "pending"),
     (AuthenticationError("expired"), "authentication_required"),
     (RateLimitError("busy"), "rate_limited"),
-    (ValidationError("rejected"), "invalid"),
 ])
-def test_only_failed_posts_are_durable_and_retry_without_preflight_get(tmp_path, error, state):
+def test_retryable_failed_posts_are_durable_and_retry_without_preflight_get(tmp_path, error, state):
     sync, store, api = setup_sync(tmp_path)
     api.error = error
     assert sync.record_position("video-a", 12.125, 500, event="stop") == state

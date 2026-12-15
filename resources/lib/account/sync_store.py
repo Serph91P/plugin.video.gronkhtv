@@ -8,6 +8,10 @@ from uuid import uuid4
 from account.progress import _offset
 
 
+# Keep the queue schema and CAS identity; only new uploads have known retry provenance.
+RETRY_UPLOAD_PREFIX = "int-v1:"
+
+
 class SyncStore:
     def __init__(self, path):
         self.path = str(path)
@@ -38,7 +42,7 @@ class SyncStore:
         if not account_id or not video_id:
             raise ValueError("account and video identifiers are required")
         record = {"account_id": account_id, "video_id": video_id,
-                  "offset": offset, "upload_id": str(uuid4())}
+                  "offset": offset, "upload_id": f"{RETRY_UPLOAD_PREFIX}{uuid4()}"}
         with self._connection() as db:
             db.execute("""INSERT INTO pending_uploads VALUES (:account_id, :video_id, :offset, :upload_id)
                 ON CONFLICT(account_id, video_id) DO UPDATE SET
