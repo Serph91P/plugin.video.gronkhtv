@@ -2000,7 +2000,8 @@ def _offer_successor(watcher, video_id, context, detail, session_identity):
                     return
             if valid():
                 xbmc.executebuiltin(f"PlayMedia({get_url(**route)},noresume)")
-    except (RuntimeError, ValueError) as exc:
+    except (RuntimeError, ValueError, HTTPException) as exc:
+        # This optional lookup cannot invalidate playback that already resolved.
         xbmc.log(f"[Gronkh.tv] Continuation unavailable ({type(exc).__name__})", xbmc.LOGWARNING)
 
 

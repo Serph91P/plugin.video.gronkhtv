@@ -298,6 +298,37 @@ def test_truncated_detail_response_fails_playback_resolution(plugin, kodi, serve
     assert not kodi.prompts and not any(path.endswith('/playlist') for path in server.calls)
 
 
+@pytest.mark.parametrize('route', ['continue_play', 'videothek_play'])
+def test_truncated_season_after_natural_end_does_not_fail_completed_playback(plugin, kodi, server, monkeypatch, route):
+    proof(server)
+    if route == 'continue_play':
+        browse(plugin, kodi)
+        [(url, _, _)] = kodi.items
+        query = urlsplit(url).query
+    else:
+        query = f'action=videothek_play&id={A}&series={SERIES}&season={SEASON}'
+        request_json = plugin.GronkhTVSession.request_json
+        monkeypatch.setattr(plugin.GronkhTVSession, 'request_json',
+                            lambda self, path, **kwargs: request_json(self, path, timeout=2))
+    monkeypatch.setattr(plugin.xbmc, 'Monitor', lambda: SimpleNamespace())
+    monkeypatch.setattr(plugin, 'watch_end', lambda *_: SimpleNamespace(
+        wait=lambda _: True, ready=lambda _: True,
+    ))
+    reads = []
+
+    def truncated_season(path):
+        assert path == SEQUENCE + '1'
+        reads.append([ok for ok, _ in kodi.playback])
+        raise IncompleteRead(b'{', 80)
+
+    monkeypatch.setattr(api, 'get_json', truncated_season)
+    plugin.router(query)
+
+    assert reads == [[True]]
+    assert [ok for ok, _ in kodi.playback] == [True]
+    assert not kodi.prompts and not kodi.notifications and not server.commands
+
+
 @pytest.mark.parametrize('fault', ['truncated', 'account-changed', 'auth'])
 def test_optional_proof_transport_failure_only_hides_unproved_successor(plugin, kodi, server, fault):
     current, _ = proof(server)
