@@ -23,3 +23,14 @@ def chapter_label(position, title):
 
 def details_label():
     return "Stream-Details anzeigen"
+
+
+def playlist_jumps(context):
+    if "playlist" in context:
+        return [(30319, "videothek_playlist_videos", {"playlist": context["playlist"]})]
+    if "season" in context:
+        return [
+            (30317, "videothek_videos", context),
+            (30318, "videothek_seasons", {"series": context["series"]}),
+        ]
+    return []

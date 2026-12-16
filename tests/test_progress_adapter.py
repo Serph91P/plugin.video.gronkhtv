@@ -46,14 +46,19 @@ def test_read_distinguishes_explicitly_absent_from_malformed_response():
         ProgressClient(Session([{"data": {}}])).read("b0b3d510-1da2-4bcb-9d6c-9d13d23b38b1")
 
 
-def test_write_posts_only_real_finite_nonnegative_offset():
+@pytest.mark.parametrize("sample,expected", [
+    (4082.005, 4082), (12.5, 13), (12.49, 12), (0.0, 0),
+    (math.nextafter(0.5, 0), 0),
+])
+def test_write_posts_only_whole_seconds_rounded_like_web_player(sample, expected):
     session = Session([{"data": {}}])
 
-    ProgressClient(session).write("b0b3d510-1da2-4bcb-9d6c-9d13d23b38b1", 12.5)
+    ProgressClient(session).write("b0b3d510-1da2-4bcb-9d6c-9d13d23b38b1", sample)
 
     assert session.calls == [
-        ("/watched/progress/b0b3d510-1da2-4bcb-9d6c-9d13d23b38b1", "POST", {"offset": 12.5}, 2)
+        ("/watched/progress/b0b3d510-1da2-4bcb-9d6c-9d13d23b38b1", "POST", {"offset": expected}, 2)
     ]
+    assert type(session.calls[0][2]["offset"]) is int
 
 
 @pytest.mark.parametrize("offset", [True, -1, math.nan, math.inf, "12"])

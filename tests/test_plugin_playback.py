@@ -63,6 +63,8 @@ def plugin(monkeypatch, tmp_path):
     xbmc.LOGWARNING = 2
     xbmc.LOGERROR = 3
     xbmc.log = lambda *args, **kwargs: None
+    setattr(xbmc, "getInfoLabel", lambda _label: "")
+    setattr(xbmc, "getLocalizedString", lambda key: "Watched" if key == 16102 else str(key))
     xbmc.executebuiltin = lambda *args, **kwargs: None
     xbmc.sleep = lambda milliseconds: None
     xbmc.Player = lambda: pytest.fail("player reached before route validation")
@@ -78,11 +80,13 @@ def plugin(monkeypatch, tmp_path):
     xbmcgui.INPUT_ALPHANUM = 0
     xbmcgui.ALPHANUM_HIDE_INPUT = 1
     xbmcgui.Dialog = FakeDialog
+    setattr(xbmcgui, "getCurrentWindowId", lambda: 10000)
     xbmcgui.ListItem = object
 
     xbmcplugin = types.ModuleType("xbmcplugin")
     xbmcplugin.SORT_METHOD_NONE = 0
     xbmcplugin.SORT_METHOD_DATEADDED = 1
+    setattr(xbmcplugin, "setProperty", lambda handle, key, value: None)
 
     xbmcvfs = types.ModuleType("xbmcvfs")
     xbmcvfs.translatePath = lambda path: str(tmp_path / path.rsplit("/", 1)[-1])
@@ -1059,8 +1063,13 @@ class RecordingTag:
 
 class RecordingListItem:
     def __init__(self, label=None, path=None):
+        self.label = label
         self.context_menu = []
+        self.properties = {}
         self.tag = RecordingTag()
+
+    def setLabel(self, label):
+        self.label = label
 
     def setArt(self, art):
         pass
@@ -1072,7 +1081,7 @@ class RecordingListItem:
         return self.tag
 
     def setProperty(self, key, value):
-        pass
+        self.properties[key] = value
 
 
 def test_context_menu_preserves_resume_chapter_action_order_and_urls(
@@ -1099,6 +1108,7 @@ def test_context_menu_preserves_resume_chapter_action_order_and_urls(
         "get_resume_record",
         lambda episode, legacy_duration=0: {"position": 75.0, "duration": 300.0},
     )
+    monkeypatch.setattr(plugin, "is_watched", lambda episode: False)
     monkeypatch.setattr(plugin, "is_favorite", lambda episode: False)
     monkeypatch.setattr(
         plugin.xbmcplugin,
@@ -1134,6 +1144,8 @@ def test_context_menu_preserves_resume_chapter_action_order_and_urls(
         ),
     ]
     assert "action=add_favorite&episode=1105&video_data=" in items[0].context_menu[3][1]
+    assert items[0].tag.calls["setPlaycount"] == [((0,), {})]
+    assert items[0].tag.calls["setResumePoint"] == [((75.0, 300.0), {})]
 
 
 def test_listing_marks_persisted_watched_episode_without_a_resume_point(plugin, monkeypatch):
@@ -1759,10 +1771,10 @@ def test_monitor_posts_the_latest_actual_account_position_on_stop(plugin, monkey
     monkeypatch.setattr(plugin.time, "monotonic", lambda: monitor.now)
     monkeypatch.setattr(plugin, "save_resume_point", lambda *args: True)
 
-    plugin.monitor_playback(1105, progress_sync=Sync(), video_id="backend-video")
+    plugin.monitor_playback(1105, progress_sync=Sync(), video_id="backend-video", provider_duration=290)
 
     assert calls == [
-        ("backend-video", 100.0, 300.0, "stop"),
+        ("backend-video", 100.0, 290, "stop"),
     ]
 
 
@@ -1896,7 +1908,10 @@ def test_explicit_playback_paths_bind_account_sync_and_backend_video_id(
     sync = object()
     monkeypatch.setattr(plugin.xbmc, "Player", lambda: player)
     monkeypatch.setattr(plugin, "get_playlist_url", lambda episode: "https://media/playlist")
-    monkeypatch.setattr(plugin, "get_video_info", lambda episode: {"id": "backend-video"})
+    lookups = []
+    monkeypatch.setattr(plugin, "get_video_info", lambda ep: lookups.append(ep) or {
+        "id": "backend-video", "source_length": 300,
+    })
     monkeypatch.setattr(plugin, "_account_progress_sync", lambda: sync)
     monkeypatch.setattr(plugin, "_account_progress_enabled", lambda: True)
     monkeypatch.setattr(plugin, "_play_direct", lambda *args: player)
@@ -1913,8 +1928,9 @@ def test_explicit_playback_paths_bind_account_sync_and_backend_video_id(
 
     getattr(plugin, handler)(params)
 
+    assert lookups == [1105]
     assert monitor_calls == [
-        ((1105,), {"progress_sync": sync, "video_id": "backend-video"})
+        ((1105,), {"progress_sync": sync, "video_id": "backend-video", "provider_duration": 300})
     ]
 
 
@@ -1933,52 +1949,30 @@ def test_account_playback_event_classifies_pause_seek_and_end(
     assert plugin._account_playback_event(previous, current, duration, speed) == expected
 
 
-def test_auto_next_binds_same_account_sync_next_backend_id_and_new_generation(plugin, monkeypatch):
+def test_legacy_next_metadata_does_not_prompt_after_near_end_stop(plugin, monkeypatch):
     monitor = PlaybackMonitor(1)
     player = PlaybackPlayer(monitor, [(299.0, 300.0)])
-    sync = object()
-    next_calls = []
+    prompts = []
 
     class Dialog:
         def yesno(self, *args, **kwargs):
-            return True
+            prompts.append((args, kwargs))
+            return False
 
     monkeypatch.setattr(plugin.xbmc, "Player", lambda: player)
     monkeypatch.setattr(plugin.xbmc, "Monitor", lambda: monitor)
     monkeypatch.setattr(plugin.time, "monotonic", lambda: monitor.now)
     monkeypatch.setattr(plugin.xbmcgui, "Dialog", Dialog)
     monkeypatch.setattr(plugin, "save_resume_point", lambda *args: True)
-    monkeypatch.setattr(plugin, "get_playlist_url", lambda episode: f"https://media/{episode}")
-    monkeypatch.setattr(
-        plugin,
-        "get_video_info",
-        lambda episode: {"id": "backend-next", "next": {}},
-    )
-    monkeypatch.setattr(plugin, "_play_direct", lambda *args: player)
-    original_monitor = plugin.monitor_playback
+    monkeypatch.setattr(plugin.xbmcgui, "ListItem", lambda path: RecordingListItem())
+    monkeypatch.setattr(plugin.xbmcplugin, "setResolvedUrl", lambda *a, **kw: None, raising=False)
+    monkeypatch.setattr(plugin, "_configure_authenticated_playback", lambda *a: False)
+    monkeypatch.setattr(plugin, "get_video_info", lambda episode: {
+        "id": "backend-current", "source_length": 300, "next": {"episode": 1106, "title": "Next"},
+    })
+    plugin.play_video("https://media/playlist", 1105)
 
-    def capture_next(*args, **kwargs):
-        if args[0] == 1106:
-            next_calls.append((args, kwargs))
-            return None
-        return original_monitor(*args, **kwargs)
-
-    monkeypatch.setattr(plugin, "monitor_playback", capture_next)
-
-    plugin.monitor_playback(
-        1105,
-        next_episode={"episode": 1106, "title": "Next"},
-        progress_sync=sync,
-        video_id="backend-current",
-        generation=3,
-    )
-
-    assert next_calls == [
-        (
-            (1106, {}),
-            {"progress_sync": sync, "video_id": "backend-next", "generation": 4},
-        )
-    ]
+    assert prompts == []
 
 
 def test_stale_playback_generation_drops_old_monitor_events(plugin, monkeypatch):

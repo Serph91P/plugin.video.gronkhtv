@@ -176,6 +176,14 @@ msgctxt "#30235"
 msgid "Progress reset could not be completed or confirmed"
 msgstr "Fortschritt konnte nicht vollständig zurückgesetzt oder bestätigt werden"
 
+msgctxt "#30236"
+msgid "GronkhTV account: Reset resume position"
+msgstr "GronkhTV-Konto: Fortsetzposition zurücksetzen"
+
+msgctxt "#30237"
+msgid "Reset the resume position for this video in your GronkhTV account? Playback will not start."
+msgstr "Die Fortsetzposition dieses Videos im GronkhTV-Konto zurücksetzen? Die Wiedergabe wird nicht gestartet."
+
 msgctxt "#30300"
 msgid "Video library"
 msgstr "Videothek"
@@ -185,8 +193,8 @@ msgid "Browse videos"
 msgstr "Videos durchsuchen"
 
 msgctxt "#30302"
-msgid "Most viewed videos"
-msgstr "Meistgesehene Videos"
+msgid "Most viewed (official Let's Plays)"
+msgstr "Meistgesehen (offizielle Let's Plays)"
 
 msgctxt "#30303"
 msgid "Search videos"
@@ -223,3 +231,47 @@ msgstr "Bitte unter Konto erneut anmelden oder die Berechtigung für dieses Vide
 msgctxt "#30311"
 msgid "Enable account playback and make sure InputStream Adaptive is available"
 msgstr "Bitte Kontowiedergabe aktivieren und prüfen, ob InputStream Adaptive verfügbar ist"
+
+msgctxt "#30312"
+msgid "Let's Plays"
+msgstr "Let's Plays"
+
+msgctxt "#30313"
+msgid "Stream archive"
+msgstr "Streamarchiv"
+
+msgctxt "#30314"
+msgid "Playlists"
+msgstr "Playlists"
+
+msgctxt "#30315"
+msgid "Live"
+msgstr "Live"
+
+msgctxt "#30316"
+msgid "Favorites"
+msgstr "Favoriten"
+
+msgctxt "#30317"
+msgid "Go to season"
+msgstr "Zur Staffel"
+
+msgctxt "#30318"
+msgid "Go to series"
+msgstr "Zur Serie"
+
+msgctxt "#30319"
+msgid "Go to playlist"
+msgstr "Zur Playlist"
+
+msgctxt "#30320"
+msgid "Next episode: {title}"
+msgstr "Nächste Folge: {title}"
+
+msgctxt "#30321"
+msgid "Browse by game"
+msgstr "Nach Spielen"
+
+msgctxt "#30322"
+msgid "Ranking changed — reopen from the first page"
+msgstr "Rangliste geändert – wieder auf der ersten Seite öffnen"

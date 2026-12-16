@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<window type="dialog">
+    <backgroundcolor>00000000</backgroundcolor>
+    <onunload condition="!String.IsEmpty(Window(Home).Property(gronkhtv.watched-refresh-instance)) + String.IsEqual(Container.Property(gronkhtv.watched-list-instance),Window(Home).Property(gronkhtv.watched-refresh-instance))">Container.Refresh</onunload>
+    <onunload>ClearProperty(gronkhtv.watched-refresh-instance,Home)</onunload>
+    <controls />
+</window>
