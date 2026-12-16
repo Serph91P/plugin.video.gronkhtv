@@ -1,3 +1,5 @@
+import json
+from contextlib import contextmanager
 from http.client import IncompleteRead
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,7 +10,7 @@ import pytest
 
 from test_playlist_continuation import ordered_page
 from test_videothek import A, B, SEASON, SERIES, SERIES_B, api, kodi, playlist, plugin, video  # noqa: F401
-from account import AuthenticationError, SessionError
+from account import AuthenticationError, GronkhTVSession, SessionError
 
 
 HISTORY = '/watched/history?page='
@@ -98,7 +100,7 @@ def server(plugin, kodi, monkeypatch, tmp_path):
     monkeypatch.setattr(plugin.xbmc, 'executebuiltin', commands.append)
     monkeypatch.setattr(plugin.xbmc, 'log', lambda message, *_: messages.append(message))
     state = SimpleNamespace(cookie=cookie, calls=calls, commands=commands, messages=messages,
-                            responses={}, hook=lambda path: None, user=None)
+                            responses={}, hook=lambda path: None, user=None, timeouts=[])
 
     class Session:
         def __init__(self, path):
@@ -113,6 +115,7 @@ def server(plugin, kodi, monkeypatch, tmp_path):
             assert method == 'GET'
             assert timeout is not None
             calls.append(path)
+            state.timeouts.append(timeout)
             result = state.responses[path]
             state.hook(path)
             if isinstance(result, Exception):
@@ -140,6 +143,51 @@ def browse(plugin, kodi):
     kodi.items.clear()
     plugin.router(urlsplit(url).query)
     assert kodi.ended[-1]['cacheToDisc'] is False
+
+
+@pytest.mark.parametrize('outcome', ['slow-success', 'timeout', 'account-changed'])
+def test_history_socket_timeout_is_bounded_and_specific_to_history(plugin, kodi, server, monkeypatch, outcome):
+    # Keep real session parsing and error translation. Replace only the opener:
+    # these response delays are compared against the actual socket timeout without sleeping.
+    calls = []
+    first, second = HISTORY + '1', HISTORY + '2'
+    pages = {
+        first: history_page([row(A)], total=3, size=1),
+        second: history_page([row(B)], page=2, total=3, size=1),
+    }
+
+    @contextmanager
+    def open_response(request, timeout):
+        url = urlsplit(request.full_url)
+        path = url.path.removeprefix('/v3') + (f'?{url.query}' if url.query else '')
+        assert request.get_method() == 'GET'
+        calls.append((path, timeout))
+        if path == '/users/self':
+            payload = {'data': {'id': 'fixture-account-one'}}
+        else:
+            payload = pages[path]
+            delay = 7 if outcome == 'timeout' and path == second else 3
+            if delay > timeout:
+                raise TimeoutError('fixture response exceeded socket timeout')
+            if outcome == 'account-changed' and path == second:
+                server.cookie.write_text('fixture-account-two')
+        yield SimpleNamespace(status=200, read=lambda: json.dumps(payload).encode())
+
+    opener = SimpleNamespace(open=open_response)
+    monkeypatch.setattr(plugin, 'GronkhTVSession', lambda path: GronkhTVSession(path, opener=opener))
+    browse(plugin, kodi)
+
+    expected_calls = [('/users/self', 2), (first, 6), (second, 6)]
+    assert kodi.ended[-1]['succeeded'] is (outcome == 'slow-success')
+    if outcome == 'slow-success':
+        expected_calls.append(('/users/self', 2))
+        assert [parse_qs(urlsplit(url).query)['id'] for url, _, _ in kodi.items] == [[A], [B]]
+        assert [notice[1] for notice in kodi.notifications] == ['30325']  # existing two-page cap
+    else:
+        assert not kodi.items
+        assert [notice[1] for notice in kodi.notifications] == ['30309' if outcome == 'timeout' else '30310']
+    assert not kodi.playback and not server.commands
+    assert calls == expected_calls
 
 
 @pytest.mark.parametrize('major, kind', [('20', 'stream'), ('21', 'stream'), ('20', 'letsplay'), ('21', 'letsplay')])
@@ -361,6 +409,7 @@ def test_optional_successor_proof_cannot_scan_unbounded_season(plugin, kodi, ser
     browse(plugin, kodi)
     expected = [DETAIL + A, f'/playlists/{SERIES}', SEASONS] + [SEQUENCE + str(n) for n in range(1, 10)]
     assert server.calls == ['/users/self', HISTORY + '1', *expected, '/users/self']
+    assert len(server.timeouts[1:]) == 12 and all(0 < timeout <= 2 for timeout in server.timeouts[1:])
     assert not kodi.items and kodi.notifications[-1][1] == '30325'
 
 

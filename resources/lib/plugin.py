@@ -1680,7 +1680,8 @@ def _continue_directory(_params):
     succeeded = False
     try:
         account = _ContinueAccount()
-        history, more = catalog_watch_history(account.read)
+        # History can exceed the normal read timeout; pagination still caps it at two GETs.
+        history, more = catalog_watch_history(lambda path: account.read(path, timeout=6))
         major = xbmc.getInfoLabel("System.BuildVersion").partition(".")[0]
         native_bookmark = major.isdecimal() and int(major) >= 21
         selection = account.selection()
