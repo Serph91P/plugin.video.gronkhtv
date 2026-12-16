@@ -49,6 +49,7 @@ from gronkhtv_api import (
     catalog_tags,
     catalog_video_by_id,
     catalog_videos,
+    catalog_watch_history,
     category_videos,
     configure_account_session,
     discovery,
@@ -103,6 +104,7 @@ _WATCHED_READBACK = "gronkhtv.confirmed-watched"
 _WATCHED_LIST_INSTANCE = "gronkhtv.watched-list-instance"
 _WATCHED_REFRESH_INSTANCE = "gronkhtv.watched-refresh-instance"
 _RESUME_RESET_TARGET = "gronkhtv.resume-reset-target"
+_CONTINUE_SELECTION = "gronkhtv.continue-selection"
 
 
 def _sync_account_indicator_from_storage():
@@ -629,7 +631,8 @@ def list_categories():
     for label, route, arguments in (
         (30312, "videothek", {}), (30313, "stream_archive", {}),
         (30314, "videothek_playlists", {}), (30315, "listing", {"category": _CATEGORIES[5]}),
-        (30316, "listing", {"category": _CATEGORIES[6]}), (30200, "listing", {"category": _CATEGORIES[7]}),
+        (30316, "listing", {"category": _CATEGORIES[6]}), (30323, "continue_watching", {}),
+        (30200, "listing", {"category": _CATEGORIES[7]}),
     ):
         _videothek_folder(_addon.getLocalizedString(label), route, **arguments)
     xbmcplugin.addSortMethod(_HANDLE, xbmcplugin.SORT_METHOD_NONE)
@@ -1524,10 +1527,12 @@ def jump_to_chapter(params):
 
 
 def router(paramstring):
-    xbmc.log(f"[Gronkh.tv] Router called with params: {paramstring}", xbmc.LOGINFO)
+    pairs = parse_qsl(paramstring, keep_blank_values=True)
+    private = ("action", "continue_play") in pairs
+    xbmc.log(f"[Gronkh.tv] Router called with params: {'continue_play' if private else paramstring}", xbmc.LOGINFO)
     params = {}
-    for key, value in parse_qsl(paramstring, keep_blank_values=True):
-        if key in _PLAYLIST_CONTEXT_KEYS:
+    for key, value in pairs:
+        if key in _PLAYLIST_CONTEXT_KEYS or (private and key in ("id", "selection", "after")):
             params[key] = "" if key in params else value
         elif value:
             params[key] = value
@@ -1535,6 +1540,8 @@ def router(paramstring):
     action_handlers = {
         "listing": handle_listing,
         "stream_archive": _stream_archive,
+        "continue_watching": _continue_directory,
+        "continue_play": _videothek_play,
         "play": handle_play,
         "play_resume": handle_play_resume,
         "play_from_start": handle_play_from_start,
@@ -1590,6 +1597,151 @@ def _videothek_folder(label, action, *, is_folder=True, **params):
 
 def _videothek_notice(message):
     xbmcgui.Dialog().notification(_plugin, _addon.getLocalizedString(message), xbmcgui.NOTIFICATION_WARNING)
+
+
+class _ContinueAccount:
+    def __init__(self):
+        self.identity = _session_file_identity()
+        self.check_file()
+        self.session = GronkhTVSession(_ACCOUNT_COOKIE_FILE)
+        self.check_file()
+        self.user = self.session.current_user(timeout=2)
+        self.account_id = _account_id(self.user)
+        if self.account_id is None:
+            raise AuthenticationError("GronkhTV login required")
+        self.check_file()
+        self.remaining = 12
+        self.deadline = time.monotonic() + 6
+        self.limited = False
+
+    def check_file(self):
+        if self.identity is None or self.identity != _session_file_identity():
+            raise AuthenticationError("GronkhTV login changed")
+
+    def verify(self):
+        self.check_file()
+        if _account_id(self.session.current_user(timeout=2)) != self.account_id:
+            raise AuthenticationError("GronkhTV login changed")
+        self.check_file()
+
+    def read(self, path, timeout=2):
+        self.check_file()
+        response = self.session.request_json(path, timeout=timeout)
+        self.check_file()
+        return response
+
+    def read_proof(self, path):
+        timeout = min(2, self.deadline - time.monotonic())
+        if self.remaining == 0 or timeout <= 0:
+            self.limited = True
+            raise RuntimeError("Successor request budget exhausted")
+        self.remaining -= 1
+        return self.read(path, timeout)
+
+    def selection(self, requested=None):
+        # Kodi re-invokes the plugin on selection. Keep the account binding only in RAM.
+        window = xbmcgui.Window(10000)
+        fingerprint = sha256(repr((self.identity, self.account_id)).encode()).hexdigest()
+        saved, _, nonce = window.getProperty(_CONTINUE_SELECTION).partition(":")
+        if requested is not None:
+            if saved != fingerprint or not nonce or requested != nonce:
+                raise AuthenticationError("GronkhTV selection expired")
+        elif saved != fingerprint or not nonce:
+            nonce = uuid4().hex
+            self.check_file()
+            window.setProperty(_CONTINUE_SELECTION, f"{fingerprint}:{nonce}")
+        return nonce
+
+
+def _continue_successor(read, source, expected=None):
+    detail = catalog_video_by_id(source, get=read, history=True)
+    if detail["episode"] is not None or not _account_watched(detail["account_progress"], detail["video_length"]):
+        return None
+    # History doesn't establish a flat playlist entry. Only the canonical season may be proved.
+    result = catalog_successor(source, {}, detail, get=read)
+    if result is None:
+        return None
+    _, route = result
+    if expected is not None and route["id"] != expected:
+        return None
+    target = catalog_video_by_id(route["id"], get=read, history=True)
+    progress = target["account_progress"]
+    if (target["episode"] is not None or target["series_id"] != route["series"]
+            or target["season_id"] != route["season"] or not target["title"].strip()
+            or progress["state"] == "unavailable" or _account_watched(progress, target["video_length"])):
+        return None
+    return target, _playback_context(route)
+
+
+def _continue_directory(_params):
+    xbmcplugin.setPluginCategory(_HANDLE, _addon.getLocalizedString(30323))
+    xbmcplugin.setContent(_HANDLE, "videos")
+    succeeded = False
+    try:
+        account = _ContinueAccount()
+        history, more = catalog_watch_history(account.read)
+        major = xbmc.getInfoLabel("System.BuildVersion").partition(".")[0]
+        native_bookmark = major.isdecimal() and int(major) >= 21
+        selection = account.selection()
+        items = {}
+        for video in history:
+            after = None
+            progress = video["account_progress"]
+            duration = video["video_length"]
+            if _account_watched(progress, duration):
+                if video["episode"] is not None or not video["series_id"] or not video["season_id"]:
+                    continue
+                after = video["id"]
+                try:
+                    successor = _continue_successor(account.read_proof, after)
+                except AuthenticationError:
+                    raise
+                except (RuntimeError, ValueError):
+                    continue  # An unproved successor must not hide independent resume entries.
+                if successor is None:
+                    continue
+                video, _ = successor
+                progress = video["account_progress"]
+                duration = video["video_length"]
+            elif progress["state"] != "valid" or not (0 < progress["offset"] < duration):
+                continue
+            video_id = video["id"]
+            if video_id in items:
+                continue
+            label = _addon.getLocalizedString(30327).format(title=video["title"]) if after else video["title"]
+            item = xbmcgui.ListItem(label=label)
+            item.setProperty("IsPlayable", "false")
+            item.setProperty("OverrideInfotag", "true")
+            if video["preview_url"]:
+                item.setArt({"thumb": video["preview_url"]})
+            tag = _videothek_tag(item, video)
+            if not native_bookmark:
+                tag.setResumePoint(0, max(1, duration))
+            offset = _videothek_apply_progress(tag, progress, duration, resume=native_bookmark)
+            if offset and not native_bookmark:
+                item.setProperty("WatchedProgress", str(max(1, int(100 * offset / duration))))
+            route = dict(action="continue_play", id=video_id, selection=selection)
+            if after:
+                route["after"] = after
+            items[video_id] = get_url(**route), item
+
+        account.verify()
+        for url, item in items.values():
+            account.check_file()
+            xbmcplugin.addDirectoryItem(_HANDLE, url, item, False)
+        account.check_file()
+        if more or account.limited:
+            _videothek_notice(30325)
+        elif not items:
+            _videothek_notice(30326 if history else 30324)
+        succeeded = True
+    except AuthenticationError:
+        _videothek_notice(30310)
+    except (RuntimeError, ValueError, HTTPException):
+        _videothek_notice(30309)
+    finally:
+        xbmcplugin.addSortMethod(_HANDLE, xbmcplugin.SORT_METHOD_NONE)
+        xbmcplugin.endOfDirectory(_HANDLE, succeeded=succeeded, cacheToDisc=False)
 
 
 def _videothek_directory(params):
@@ -1864,22 +2016,52 @@ def _videothek_media_matches(player, url, video_id, context):
 
 
 def _videothek_play(params):
+    continuing = params.get("action") == "continue_play"
     try:
         path = catalog_playlist_path(params.get("id"))
-        context = _playback_context(params)
+        video_id = _optional_uuid(params["id"])
+        context = {} if continuing else _playback_context(params)
+        after = None
+        if continuing:
+            selection = params.get("selection", "")
+            if len(selection) != 32 or not all(char in "0123456789abcdef" for char in selection):
+                raise AuthenticationError("GronkhTV selection expired")
+            if "after" in params:
+                after = _optional_uuid(params["after"])
+                if after is None or after == video_id:
+                    raise ValueError("Invalid continuation source")
         if _HANDLE == -1:
             # Non-playable plugin rows run as scripts. Resolve the same UUID on
             # a fresh item without the listing bookmark or a native resume menu.
-            route = get_url(action="videothek_play", id=_optional_uuid(params["id"]), **context)
+            route_params = dict(action="continue_play" if continuing else "videothek_play", id=video_id, **context)
+            if continuing:
+                route_params["selection"] = selection
+                if after:
+                    route_params["after"] = after
+            route = get_url(**route_params)
             xbmc.executebuiltin(f"PlayMedia({route},noresume)")
             return
-        identity = _session_file_identity()
-        if identity is None:
-            raise AuthenticationError("GronkhTV login required")
-        session = GronkhTVSession(_ACCOUNT_COOKIE_FILE)
-        user = session.current_user()
-        video = catalog_video_by_id(params.get("id"), session)
-        video_id = video["id"]
+        if continuing:
+            account = _ContinueAccount()
+            account.selection(selection)
+            session, user, identity = account.session, account.user, account.identity
+            if after:
+                successor = _continue_successor(account.read_proof, after, expected=video_id)
+                account.check_file()
+                if successor is None:
+                    raise ValueError("Continuation no longer available")
+                video, context = successor
+            else:
+                video = catalog_video_by_id(video_id, get=account.read, history=True)
+            account.verify()
+        else:
+            identity = _session_file_identity()
+            if identity is None:
+                raise AuthenticationError("GronkhTV login required")
+            session = GronkhTVSession(_ACCOUNT_COOKIE_FILE)
+            user = session.current_user()
+            video = catalog_video_by_id(params.get("id"), session)
+            video_id = video["id"]
         url = API_BASE + path
         item = xbmcgui.ListItem(label=video["title"], path=url)
         if preview_url := video["preview_url"]:
@@ -1889,7 +2071,10 @@ def _videothek_play(params):
         elif session.request_bytes(path).startswith(b"#EXTM3U"):
             progress = None
             progress_sync = _bound_progress_sync(session, user, identity)
-            if progress_sync is not None:
+            if continuing:
+                account.check_file()
+                progress = video["account_progress"]
+            elif progress_sync is not None:
                 progress = ResumeStartController(progress_sync, video_id).resolve(
                     local_offset=0, aborted=xbmc.Monitor().abortRequested,
                 )
@@ -1902,10 +2087,12 @@ def _videothek_play(params):
                 return _videothek_media_matches(player, url, video_id, context)
 
             if progress_sync is None or not progress_sync.is_active():
-                progress = progress_sync = None
+                progress_sync = None
+                if not continuing:
+                    progress = None
             duration = video["video_length"]
             choice = None
-            if (progress_sync is not None and progress and progress.get("state") == "valid" and duration > 0
+            if ((continuing or progress_sync is not None) and progress and progress.get("state") == "valid" and duration > 0
                     and progress["offset"] > 0 and not _account_watched(progress, duration)):
                 position = seconds_to_time(int(progress["offset"]))
                 choice = xbmcgui.Dialog().select(video["title"], [
@@ -1929,6 +2116,8 @@ def _videothek_play(params):
                 # Kodi applies StartPercent before following its Resume sentinel to a local bookmark.
                 item.setProperty("StartPercent", "0")
             item.setProperty("IsPlayable", "true")
+            if continuing:
+                account.verify()
             if _session_file_identity() != identity:
                 raise AuthenticationError("GronkhTV login changed before playback")
             watcher = watch_end(xbmc.Player, item) if context or (video["series_id"] and video["season_id"]) else None
