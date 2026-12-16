@@ -1,3 +1,4 @@
+from http.client import IncompleteRead
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -7,7 +8,7 @@ import pytest
 
 from test_playlist_continuation import ordered_page
 from test_videothek import A, B, SEASON, SERIES, SERIES_B, api, kodi, playlist, plugin, video  # noqa: F401
-from account import SessionError
+from account import AuthenticationError, SessionError
 
 
 HISTORY = '/watched/history?page='
@@ -280,6 +281,46 @@ def proof(server):
     return current, following
 
 
+@pytest.mark.parametrize('successor', [False, True])
+def test_truncated_detail_response_fails_playback_resolution(plugin, kodi, server, successor):
+    if successor:
+        proof(server)
+    else:
+        server.responses[HISTORY + '1'] = history_page([row(A)])
+    browse(plugin, kodi)
+    [(url, _, _)] = kodi.items
+    server.responses[DETAIL + (B if successor else A)] = IncompleteRead(b'{', 80)
+
+    plugin.router(urlsplit(url).query)
+
+    assert [ok for ok, _ in kodi.playback] == [False]
+    assert kodi.notifications[-1][1] == '30309'
+    assert not kodi.prompts and not any(path.endswith('/playlist') for path in server.calls)
+
+
+@pytest.mark.parametrize('fault', ['truncated', 'account-changed', 'auth'])
+def test_optional_proof_transport_failure_only_hides_unproved_successor(plugin, kodi, server, fault):
+    current, _ = proof(server)
+    server.responses[HISTORY + '1'] = history_page([row(B, 77), {'video': current}])
+    server.responses[SEQUENCE + '1'] = (AuthenticationError('fixture auth failure') if fault == 'auth'
+                                       else IncompleteRead(b'{', 80))
+    if fault == 'account-changed':
+        server.hook = lambda path: server.cookie.write_text('fixture-account-two') if path == SEQUENCE + '1' else None
+
+    browse(plugin, kodi)
+
+    assert not kodi.playback and not server.commands
+    assert kodi.ended[-1]['succeeded'] is (fault == 'truncated')
+    if fault == 'truncated':
+        [(url, item, _)] = kodi.items
+        params = parse_qs(urlsplit(url).query)
+        assert params['id'] == [B] and 'after' not in params
+        assert item.label == row(B)['video']['title']
+    else:
+        assert not kodi.items
+        assert kodi.notifications[-1][1] == '30310'
+
+
 def test_optional_successor_proof_cannot_scan_unbounded_season(plugin, kodi, server):
     current, _ = proof(server)
     for number in range(1, 21):
@@ -292,7 +333,7 @@ def test_optional_successor_proof_cannot_scan_unbounded_season(plugin, kodi, ser
     assert not kodi.items and kodi.notifications[-1][1] == '30325'
 
 
-@pytest.mark.parametrize('change', [None, 'source-reset', 'changed-order', 'already-watched', 'account-changed'])
+@pytest.mark.parametrize('change', [None, 'source-reset', 'changed-order', 'already-watched', 'account-changed', 'auth'])
 def test_next_offer_is_explicit_and_proof_is_rechecked_on_selection(plugin, kodi, server, change):
     current, following = proof(server)
     browse(plugin, kodi)
@@ -306,6 +347,8 @@ def test_next_offer_is_explicit_and_proof_is_rechecked_on_selection(plugin, kodi
         server.responses[SEQUENCE + '1'] = ordered_page([current], 1, 1)
     elif change == 'already-watched':
         following['watch_progress'] = {'offset': 295, 'marked_as_watched': True}
+    elif change == 'auth':
+        server.responses[SEQUENCE + '1'] = AuthenticationError('fixture auth failure')
     elif change == 'account-changed':
         def during_sequence(path):
             if path == SEQUENCE + '1':
@@ -316,6 +359,8 @@ def test_next_offer_is_explicit_and_proof_is_rechecked_on_selection(plugin, kodi
     assert ok == (change is None)
     assert bool(playable.path.endswith(B + '/playlist')) == ok
     assert not kodi.prompts and not server.commands
+    if change in ('account-changed', 'auth'):
+        assert kodi.notifications[-1][1] == '30310'
 
 
 @pytest.mark.parametrize('fault', ['flat-without-entry', 'detail-wrong-id', 'detail-wrong-season', 'unofficial',

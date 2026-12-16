@@ -640,6 +640,8 @@ def catalog_successor(video_id, context, detail=None, *, valid=lambda: True, get
         if successor["episode"] is not None:
             route.update(action="play", video=successor["episode"])
         return successor["title"], route
+    except AuthenticationError:
+        raise
     except (RuntimeError, ValueError):
         return None
 

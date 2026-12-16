@@ -1626,9 +1626,10 @@ class _ContinueAccount:
 
     def read(self, path, timeout=2):
         self.check_file()
-        response = self.session.request_json(path, timeout=timeout)
-        self.check_file()
-        return response
+        try:
+            return self.session.request_json(path, timeout=timeout)
+        finally:
+            self.check_file()
 
     def read_proof(self, path):
         timeout = min(2, self.deadline - time.monotonic())
@@ -1696,7 +1697,7 @@ def _continue_directory(_params):
                     successor = _continue_successor(account.read_proof, after)
                 except AuthenticationError:
                     raise
-                except (RuntimeError, ValueError):
+                except (RuntimeError, ValueError, HTTPException):
                     continue  # An unproved successor must not hide independent resume entries.
                 if successor is None:
                     continue
@@ -2132,7 +2133,7 @@ def _videothek_play(params):
             _videothek_notice(30309)
     except AuthenticationError:
         _videothek_notice(30310)
-    except (SessionError, ValueError, RuntimeError):
+    except (SessionError, ValueError, RuntimeError, HTTPException):
         _videothek_notice(30309)
     if _HANDLE != -1:
         xbmcplugin.setResolvedUrl(_HANDLE, False, listitem=xbmcgui.ListItem())
