@@ -51,12 +51,10 @@ jobs:
         run: python -m pytest -q
 
       - name: Kodi Add-on Checker (Omega)
-        run: |
-          kodi-addon-checker ${{ github.event.repository.name }} --branch=omega
+        run: python "${{ github.event.repository.name }}/scripts/check_kodi_addon.py" "${{ github.event.repository.name }}" --branch=omega
 
       - name: Kodi Add-on Checker (Nexus)
-        run: |
-          kodi-addon-checker ${{ github.event.repository.name }} --branch=nexus
+        run: python "${{ github.event.repository.name }}/scripts/check_kodi_addon.py" "${{ github.event.repository.name }}" --branch=nexus
 
   package:
     name: Package Validation

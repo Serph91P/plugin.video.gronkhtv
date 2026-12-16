@@ -6,8 +6,8 @@
 
 - Aktuelle, meistgesehene und alle Archiv-Streams
 - Suche, Spiele-Filter und Kapitel
-- Separate Videothek für Let's Plays: Folgen, Serien und Staffeln durchsuchen
-- Favoriten, Wiedergabefortschritt und Auto-Next
+- Let's Plays nach Folgen, Serien und Staffeln durchsuchen; öffentliche Playlists öffnen
+- Favoriten, Wiedergabefortschritt und bestätigte Wiedergabe der nächsten Folge
 - GronkhTV-Anmeldung mit optionaler Zwei-Faktor-Authentifizierung
 - Kontositzung fuer API-Anfragen und geschuetzte HLS-Wiedergabe
 - Twitch-Livestreams ueber `plugin.video.twitch`
@@ -23,15 +23,17 @@ Das Passwort wird nicht gespeichert. Das Addon speichert nur die von GronkhTV ge
 
 Die Option **Kontositzung fuer Archiv-Wiedergabe verwenden** uebergibt die Sitzung auch an InputStream Adaptive. Ist keine gueltige Kontositzung vorhanden, bleiben oeffentlich erreichbare Archiv-Inhalte nutzbar.
 
-## Videothek
+## Let's Plays und Playlists
 
-Öffne **Videothek** im Hauptmenü. Dort kannst du Videos durchsuchen, nach Aufrufen sortieren, nach einem Titel suchen oder über **Nach Tags**, **Nach Serien** und **Nach Spielen** einsteigen. Die Spiele werden den Serien zugeordnet, unabhängig von den Kapiteln im Streamarchiv. Bei einem Tagfilter kann eine Seite leer sein; über **Nächste Seite** geht es weiter, solange der Server weitere Ergebnisse meldet.
+Öffne **Let's Plays** im Hauptmenü. Dort kannst du Videos durchsuchen, nach Aufrufen sortieren, nach einem Titel suchen oder über **Nach Tags**, **Nach Serien** und **Nach Spielen** einsteigen. Die Spiele werden den Serien zugeordnet, unabhängig von den Kapiteln im **Streamarchiv**. Bei einem Tagfilter kann eine Seite leer sein; über **Nächste Seite** geht es weiter, solange der Server weitere Ergebnisse meldet.
 
-Für Details und Wiedergabe verwende deine bestehende GronkhTV-Anmeldung; zur Wiedergabe müssen Kontowiedergabe und InputStream Adaptive verfügbar sein. Folgen werden direkt über ihre Video-ID geöffnet. Die Videothek nutzt keine Stream-Favoriten und liest oder schreibt keine Stream-Fortschrittsdaten.
+**Playlists** zeigt öffentliche Listen. Listen ohne Staffeln öffnen direkt ihre Videos. Je nach Liste führt das Kontextmenü **Zur Staffel**, **Zur Serie** oder **Zur Playlist**. Nach dem natürlichen Ende wird die nächste Folge mit Titel angeboten, wenn sie sich eindeutig aus der Liste oder aus der offiziellen Staffel des Videos bestimmen lässt. Die Wiedergabe startet erst nach Bestätigung.
+
+Für Details und Wiedergabe von Let's Plays verwende deine bestehende GronkhTV-Anmeldung; zur Wiedergabe müssen Kontowiedergabe und InputStream Adaptive verfügbar sein. Folgen werden über ihre Video-ID geöffnet. Stream-Aufzeichnungen in Playlists verwenden weiterhin die Archiv-Wiedergabe.
 
 ## Live-Streams
 
-Der Ordner **Live-Streams** zeigt die aktuell von GronkhTV beworbenen Twitch-Kanaele. Die Wiedergabe erfolgt ueber das offizielle Kodi-Addon `plugin.video.twitch`. Twitch-Anmeldung, Abonnements, Turbo, Qualitaetseinstellungen und andere Twitch-Kontovorteile werden deshalb im Twitch-Addon verwaltet.
+Der Ordner **Live** zeigt die aktuell von GronkhTV beworbenen Twitch-Kanaele. Die Wiedergabe erfolgt ueber das offizielle Kodi-Addon `plugin.video.twitch`. Twitch-Anmeldung, Abonnements, Turbo, Qualitaetseinstellungen und andere Twitch-Kontovorteile werden deshalb im Twitch-Addon verwaltet.
 
 ## Abhaengigkeiten
 
