@@ -8,6 +8,7 @@ from urllib.request import Request, urlopen
 from uuid import UUID
 
 from account import AuthenticationError
+from account.progress import ProgressProtocolError, parse_remote_progress
 
 API_BASE = "https://backend.gronkh.tv/v3"
 _TIMEOUT = 10
@@ -16,6 +17,8 @@ _MAX_URL_DECODE_ROUNDS = 4
 _MAX_CHAPTER_ROUTE_OFFSET = 31536000
 _CATALOG_PAGE_SIZE = 20
 _CATALOG_REQUEST_BUDGET = 5
+_HISTORY_PAGES = 2
+_HISTORY_MAX_PAGE_SIZE = 100
 OFFICIAL_VIEWS_CURSOR = "official-views:"
 DEFAULT_HEADERS = {
     "User-Agent": _UA,
@@ -432,9 +435,9 @@ def catalog_playlists(page):
     return playlists, _next_page(response, page)
 
 
-def catalog_playlist(playlist):
+def catalog_playlist(playlist, *, get=None):
     playlist = _uuid(playlist)
-    row = _mapping(unwrap_data(get_json(f"/playlists/{playlist}")))
+    row = _mapping(unwrap_data((get or get_json)(f"/playlists/{playlist}")))
     if _optional_uuid(row.get("id")) != playlist or not _public_playlist(row):
         raise ValueError("GronkhTV did not return the requested public playlist")
     return row
@@ -482,27 +485,69 @@ def catalog_tags():
             if type(row.get("tag_id")) is int and row["tag_id"] > 0 and _text(row.get("title"))]
 
 
-def catalog_video_by_id(video_id, session=None):
+def _account_progress_snapshot(row):
+    try:
+        progress = parse_remote_progress(row["watch_progress"])
+    except (KeyError, ValueError, OverflowError, ProgressProtocolError):
+        return {"state": "unavailable"}
+    return {"state": progress.status, "offset": progress.offset, "marked_as_watched": progress.marked_as_watched}
+
+
+def catalog_watch_history(get):
+    """Use the first occurrence of each video, in provider order, without following links."""
+    videos = {}
+    layout = None
+    for number in range(1, _HISTORY_PAGES + 1):
+        response = get(f"/watched/history?page={number}")
+        rows, last, layout = _ordered_page(response, number, layout)
+        links = _mapping(response.get("links"))
+        next_link = links.get("next")
+        more = number < last
+        if (layout[0] > _HISTORY_MAX_PAGE_SIZE or "next" not in links
+                or (more and (not isinstance(next_link, str) or not next_link.strip()))
+                or (not more and next_link is not None)):
+            raise ValueError("Invalid history pagination")
+        for row in rows:
+            raw = _mapping(_mapping(row).get("video"))
+            video_id = _optional_uuid(raw.get("id"))
+            if video_id and video_id not in videos:
+                video = _catalog_video(raw, streams=True)
+                videos[video_id] = (dict(video, account_progress=_account_progress_snapshot(raw))
+                                    if video and video["title"].strip() else None)
+        if not more:
+            break
+    result = [video for video in videos.values() if video]
+    if not result and layout[1]:
+        raise ValueError("No valid video in nonempty history")
+    return result, more
+
+
+def catalog_video_by_id(video_id, session=None, *, get=None, history=False):
     video_id = _uuid(video_id)
     path = f"/videos/{video_id}"
-    get = session.request_json if session is not None else get_json
-    video = _catalog_video(_mapping(unwrap_data(get(path))))
+    get = get or (session.request_json if session is not None else get_json)
+    raw = _mapping(unwrap_data(get(path)))
+    video = _catalog_video(raw, streams=history)
     if not video or video["id"] != video_id:
         raise ValueError("GronkhTV returned a different video")
+    if history:
+        video["account_progress"] = _account_progress_snapshot(raw)
     return video
 
 
-def canonical_season(video_id, detail):
+def canonical_season(video_id, detail, *, get=None):
     if not detail or detail.get("id") != video_id or not detail.get("series_id") or not detail.get("season_id"):
         return None
-    return catalog_season_context(detail["series_id"], detail["season_id"])
+    return catalog_season_context(detail["series_id"], detail["season_id"], get=get)
 
 
-def catalog_season_context(series, season):
-    playlist = catalog_playlist(series)
+def catalog_season_context(series, season, *, get=None):
+    playlist = catalog_playlist(series, get=get)
     if playlist.get("is_official") is not True or not playlist["is_season_mode"]:
         return None
-    rows = get_json(f"/playlists/{_uuid(series)}/seasons")
+    rows = (get or get_json)(f"/playlists/{_uuid(series)}/seasons")
+    if get is not None and (not isinstance(rows, dict) or "meta" in rows or "links" in rows):
+        return None  # The canonical seasons endpoint must return a complete, unpaged array.
     matches = [row for row in _rows(unwrap_data(rows)) if _optional_uuid(row.get("id")) == season]
     if len(matches) == 1:
         meta = _mapping(matches[0].get("meta"))
@@ -522,25 +567,26 @@ def _ordered_page(response, page, last_layout):
         raise ValueError("Invalid playlist pagination")
     start = (page - 1) * size
     count = min(size, total - start)
+    first, end = meta.get("from"), meta.get("to")
     if (not isinstance(rows, list) or len(rows) != count
-            or meta.get("from") != (start + 1 if count else None)
-            or meta.get("to") != (start + count if count else None)):
+            or (count and (type(first) is not int or type(end) is not int or (first, end) != (start + 1, start + count)))
+            or (not count and (first is not None or end is not None))):
         raise ValueError("Incomplete playlist page")
     return rows, last, (size, total)
 
 
-def catalog_successor(video_id, context, detail=None, *, valid=lambda: True):
+def catalog_successor(video_id, context, detail=None, *, valid=lambda: True, get=None):
     """Use a complete, unambiguous API sequence, never metadata's legacy 'next'."""
     try:
         video_id = _uuid(video_id)
         if not context:
-            context = canonical_season(video_id, detail)
+            context = canonical_season(video_id, detail, get=get)
         if not context:
             return None
         if set(context) == {"playlist", "entry"}:
             playlist = _uuid(context["playlist"])
             target = _uuid(context["entry"])
-            if catalog_playlist(playlist)["is_season_mode"]:
+            if catalog_playlist(playlist, get=get)["is_season_mode"]:
                 return None
             path = _flat_playlist_path(playlist, "{page}")
             scope = {"playlist": playlist}
@@ -558,7 +604,7 @@ def catalog_successor(video_id, context, detail=None, *, valid=lambda: True):
         found = False
         last = 1
         while page <= last and valid():
-            rows, last, layout = _ordered_page(get_json(path.format(page=page)), page, layout)
+            rows, last, layout = _ordered_page((get or get_json)(path.format(page=page)), page, layout)
             for row in rows:
                 row = _mapping(row)
                 if playlist:
@@ -567,6 +613,11 @@ def catalog_successor(video_id, context, detail=None, *, valid=lambda: True):
                 else:
                     video = _catalog_video(row)
                     position = _mapping(row.get("meta")).get("position")
+                    if get is not None and video and any(
+                        video[key] not in (None, expected)
+                        for key, expected in (("series_id", series), ("season_id", season))
+                    ):
+                        return None
                 if not video or type(position) is not int or (previous is not None and position <= previous):
                     return None
                 identity = video["entry"] if playlist else video["id"]
@@ -589,6 +640,8 @@ def catalog_successor(video_id, context, detail=None, *, valid=lambda: True):
         if successor["episode"] is not None:
             route.update(action="play", video=successor["episode"])
         return successor["title"], route
+    except AuthenticationError:
+        raise
     except (RuntimeError, ValueError):
         return None
 
@@ -786,7 +839,10 @@ def _normalize_watch_progress(progress):
     offset = progress.get("offset")
     if isinstance(offset, bool) or not isinstance(offset, (int, float)):
         return None
-    if not math.isfinite(offset) or offset < 0:
+    try:
+        if not math.isfinite(offset) or offset < 0:
+            return None
+    except OverflowError:
         return None
     normalized = {"offset": offset}
     for field in ("updated_at", "marked_as_watched", "percentage"):

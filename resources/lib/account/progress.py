@@ -39,18 +39,7 @@ class ProgressClient:
             raise ProgressProtocolError("Progress response belongs to a different video")
         if "watch_progress" not in data:
             raise ProgressProtocolError("Video response has no watch_progress field")
-        progress = data["watch_progress"]
-        if progress is None:
-            return RemoteProgress(status="absent")
-        if not isinstance(progress, dict):
-            raise ProgressProtocolError("watch_progress is not an object")
-        offset = _offset(progress.get("offset"))
-        return RemoteProgress(
-            status="valid",
-            offset=offset,
-            updated_at=_optional_string(progress.get("updated_at")),
-            marked_as_watched=_optional_bool(progress.get("marked_as_watched")),
-        )
+        return parse_remote_progress(data["watch_progress"])
 
     def write(self, video_id, offset):
         video_id = _video_id(video_id)
@@ -61,6 +50,19 @@ class ProgressClient:
             payload={"offset": _wire_seconds(offset)},
             timeout=self._timeout,
         )
+
+
+def parse_remote_progress(progress):
+    if progress is None:
+        return RemoteProgress(status="absent")
+    if not isinstance(progress, dict):
+        raise ProgressProtocolError("watch_progress is not an object")
+    return RemoteProgress(
+        status="valid",
+        offset=_offset(progress.get("offset")),
+        updated_at=_optional_string(progress.get("updated_at")),
+        marked_as_watched=_optional_bool(progress.get("marked_as_watched")),
+    )
 
 
 def _video_id(value):
