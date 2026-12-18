@@ -295,3 +295,11 @@ msgstr "In deinem Verlauf gibt es keine Videos zum Weitersehen."
 msgctxt "#30327"
 msgid "Next episode: {title}"
 msgstr "Nächste Folge: {title}"
+
+msgctxt "#30328"
+msgid "Recently uploaded"
+msgstr "Neu hochgeladen"
+
+msgctxt "#30329"
+msgid "Recently uploaded (limited selection, dates in UTC)"
+msgstr "Neu hochgeladen (begrenzte Auswahl, Datum in UTC)"

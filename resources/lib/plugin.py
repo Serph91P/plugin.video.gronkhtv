@@ -42,6 +42,7 @@ from gronkhtv_api import (
     catalog_playlist_path,
     catalog_playlist_videos,
     catalog_playlists,
+    catalog_recent_uploads,
     catalog_season_context,
     catalog_seasons,
     catalog_series,
@@ -632,6 +633,7 @@ def list_categories():
         (30312, "videothek", {}), (30313, "stream_archive", {}),
         (30314, "videothek_playlists", {}), (30315, "listing", {"category": _CATEGORIES[5]}),
         (30316, "listing", {"category": _CATEGORIES[6]}), (30323, "continue_watching", {}),
+        (30328, "recent_uploads", {}),
         (30200, "listing", {"category": _CATEGORIES[7]}),
     ):
         _videothek_folder(_addon.getLocalizedString(label), route, **arguments)
@@ -1541,6 +1543,7 @@ def router(paramstring):
         "listing": handle_listing,
         "stream_archive": _stream_archive,
         "continue_watching": _continue_directory,
+        "recent_uploads": _videothek_directory,
         "continue_play": _videothek_play,
         "play": handle_play,
         "play_resume": handle_play_resume,
@@ -1749,6 +1752,7 @@ def _continue_directory(_params):
 def _videothek_directory(params):
     action = params["action"]
     xbmcplugin.setPluginCategory(_HANDLE, _addon.getLocalizedString(
+        30329 if action == "recent_uploads" else
         30314 if action in ("videothek_playlists", "videothek_playlist_videos") else 30312))
     xbmcplugin.setContent(_HANDLE, "videos")
     succeeded = False
@@ -1795,6 +1799,16 @@ def _videothek_directory(params):
                     if not game or row["slug"] == game:
                         _videothek_folder(row["title"], "videothek_seasons", series=row["id"])
             _videothek_more(params, more)
+        elif action == "recent_uploads":
+            groups = catalog_recent_uploads()
+            if "group" in params:
+                _, rows = groups.get(_optional_uuid(params["group"]), (None, []))
+                _list_videothek_videos(params, recent_rows=rows)
+            else:
+                for group, (title, _) in groups.items():
+                    _videothek_folder(title, action, group=group)
+                if not groups:
+                    _videothek_notice(30308)
         elif action == "videothek_playlists":
             playlists, more = catalog_playlists(params.get("page", 1))
             for playlist, (title, seasonal) in playlists.items():
@@ -1818,7 +1832,11 @@ def _videothek_directory(params):
     except (SessionError, RuntimeError, ValueError, HTTPException):
         _videothek_notice(30309)
     finally:
-        xbmcplugin.addSortMethod(_HANDLE, xbmcplugin.SORT_METHOD_NONE)
+        if action == "recent_uploads" and "group" in params:
+            # Keep the dated row label instead of Kodi's default VideoInfoTag title.
+            xbmcplugin.addSortMethod(_HANDLE, xbmcplugin.SORT_METHOD_NONE, labelMask="%L")
+        else:
+            xbmcplugin.addSortMethod(_HANDLE, xbmcplugin.SORT_METHOD_NONE)
         xbmcplugin.endOfDirectory(_HANDLE, succeeded=succeeded, cacheToDisc=False)
 
 
@@ -1838,18 +1856,21 @@ def _videothek_search(_params):
 def _refresh_videothek_listing():
     base, _, query = xbmc.getInfoLabel("Container.FolderPath").partition("?")
     if base == _URL and dict(parse_qsl(query)).get("action") in (
-        "videothek_videos", "videothek_playlist_videos", "videothek_seasons",
+        "videothek_videos", "videothek_playlist_videos", "videothek_seasons", "recent_uploads",
     ):
         xbmc.executebuiltin("Container.Refresh")
 
 
-def _list_videothek_videos(params):
+def _list_videothek_videos(params, *, recent_rows=None):
     playlist = _optional_uuid(params.get("playlist"))
     cursor = params.get("cursor", "")
     # Keep stored raw search continuations valid; only the menu entry starts the new ranking.
-    ranked = (params.get("order") == "views" and not any(k in params for k in ("query", "tag", "series", "season", "playlist"))
+    ranked = (recent_rows is None and params.get("order") == "views"
+              and not any(k in params for k in ("query", "tag", "series", "season", "playlist"))
               and (cursor.startswith(OFFICIAL_VIEWS_CURSOR) or not cursor and str(params.get("page", 1)) == "1"))
-    if playlist:
+    if recent_rows is not None:
+        rows, more = recent_rows, None
+    elif playlist:
         rows, more = catalog_playlist_videos(playlist, params.get("page", 1))
     elif ranked:
         xbmcplugin.setPluginCategory(_HANDLE, _addon.getLocalizedString(30302))
@@ -1882,7 +1903,8 @@ def _list_videothek_videos(params):
         video_id = video["id"]
         duration = video["video_length"]
         remote = progress.get(video_id)
-        item = xbmcgui.ListItem(label=video["title"])
+        label = f'{video["upload_date"]} · {video["title"]}' if recent_rows is not None else video["title"]
+        item = xbmcgui.ListItem(label=label)
         # A playable listing bookmark lets Kodi ask before we can read fresh progress.
         item.setProperty("IsPlayable", "false")
         item.setProperty("OverrideInfotag", "true")
@@ -1900,7 +1922,9 @@ def _list_videothek_videos(params):
             tag.setPlot("\n\n".join(filter(None, (_addon.getLocalizedString(30231), plot))))
         episode = video["episode"]
         playback_context = {}
-        if playlist:
+        if recent_rows is not None:
+            playback_context = video["playback_context"]
+        elif playlist:
             playback_context = {"playlist": playlist, "entry": video["entry"]}
         elif series and season:
             playback_context = {"series": series, "season": season}
@@ -1926,6 +1950,8 @@ def _list_videothek_videos(params):
         for label, action, target in playlist_jumps(jump_context):
             context.append((_addon.getLocalizedString(label), f"Container.Update({get_url(action=action, **target)})"))
         item.addContextMenuItems(context)
+        if recent_rows is not None and "playlist" in playback_context:
+            playback_context = {}  # Flat membership is for navigation, not continuation.
         if episode is None:
             route = get_url(action="videothek_play", id=video_id, **playback_context)
         else:

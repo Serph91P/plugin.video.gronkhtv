@@ -27,6 +27,8 @@ Die Option **Kontositzung fuer Archiv-Wiedergabe verwenden** uebergibt die Sitzu
 
 Öffne **Let's Plays** im Hauptmenü. Dort kannst du Videos durchsuchen, nach Aufrufen sortieren, nach einem Titel suchen oder über **Nach Tags**, **Nach Serien** und **Nach Spielen** einsteigen. Die Spiele werden den Serien zugeordnet, unabhängig von den Kapiteln im **Streamarchiv**. Bei einem Tagfilter kann eine Seite leer sein; über **Nächste Seite** geht es weiter, solange der Server weitere Ergebnisse meldet.
 
+**Neu hochgeladen** zeigt eine begrenzte Auswahl aus den ersten fünf Suchseiten, gruppiert nach Serie oder eindeutig zugeordneter öffentlicher Playlist. Das angezeigte Datum ist der Videoupload in UTC, nicht die Veröffentlichung oder der Zeitpunkt der Aufnahme in eine Playlist.
+
 **Playlists** zeigt öffentliche Listen. Listen ohne Staffeln öffnen direkt ihre Videos. Je nach Liste führt das Kontextmenü **Zur Staffel**, **Zur Serie** oder **Zur Playlist**. Nach dem natürlichen Ende wird die nächste Folge mit Titel angeboten, wenn sie sich eindeutig aus der Liste oder aus der offiziellen Staffel des Videos bestimmen lässt. Die Wiedergabe startet erst nach Bestätigung.
 
 Für Details und Wiedergabe von Let's Plays verwende deine bestehende GronkhTV-Anmeldung; zur Wiedergabe müssen Kontowiedergabe und InputStream Adaptive verfügbar sein. Folgen werden über ihre Video-ID geöffnet. Stream-Aufzeichnungen in Playlists verwenden weiterhin die Archiv-Wiedergabe.
