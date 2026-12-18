@@ -141,11 +141,38 @@ def test_recent_navigation_handles_empty_outage_and_retry(plugin, kodi, monkeypa
     assert kodi.ended[-1]['succeeded'] and len(kodi.items) == 1
 
 
-def test_recent_menu_group_and_video_routes_reuse_progress_and_context(plugin, kodi, monkeypatch):
+@pytest.fixture
+def sort_methods(plugin, kodi, monkeypatch):
+    methods = []
+
+    def add_sort_method(handle, sortMethod, labelMask='', label2Mask=''):
+        # Kodi Omega's ModuleXbmcplugin default for SORT_METHOD_NONE.
+        methods.append((sortMethod, labelMask or '%T', label2Mask or '%D'))
+
+    monkeypatch.setattr(plugin.xbmcplugin, 'addSortMethod', add_sort_method)
+    return methods
+
+
+@pytest.mark.parametrize('action', ['videothek', 'videothek_videos', 'continue_watching'])
+def test_other_directories_keep_default_title_mask(plugin, kodi, monkeypatch, sort_methods, action):
+    monkeypatch.setattr(api, 'post_json', lambda *_: ordered_page([upload(A)], 1, 1))
+    plugin.router(f'action={action}')
+    assert sort_methods == [(plugin.xbmcplugin.SORT_METHOD_NONE, '%T', '%D')]
+    if action == 'continue_watching':
+        assert kodi.notifications[-1][1] == '30310'  # No account in this fixture.
+    else:
+        assert kodi.ended[-1]['succeeded'] and kodi.items
+        if action == 'videothek_videos':
+            [(_, item, folder)] = kodi.items
+            assert not folder and item.label == item.title == A
+
+
+def test_recent_menu_group_and_video_routes_reuse_progress_and_context(plugin, kodi, monkeypatch, sort_methods):
     canonical, flat = upload(A), upload(B, season=False)
     canonical['meta']['duration'] = 300
-
-    provider(monkeypatch, {1: [canonical, flat]}, [
+    canonical['title'] = 'Z Newer episode'
+    older = dict(upload(C, '2026-12-16T22:00:00Z'), title='A Older episode')
+    provider(monkeypatch, {1: [older, canonical, flat]}, [
         dict(playlist(SERIES, seasonal=True), title='A series'), dict(playlist(FLAT), title='A flat playlist'),
     ], extra={flat_path(FLAT): ordered_page([member(flat)], 1, 1)})
     builtins, categories = [], []
@@ -155,22 +182,41 @@ def test_recent_menu_group_and_video_routes_reuse_progress_and_context(plugin, k
     plugin.router('')
     [menu] = [url for url, item, folder in kodi.items if item.label == '30328' and folder]
     kodi.items.clear()
+    sort_methods.clear()
     plugin.router(urlsplit(menu).query)
     groups = {item.label: url for url, item, folder in kodi.items if folder}
     assert set(groups) == {'A series', 'A flat playlist'} and categories[-1] == '30329'
-    for group, expected, context_labels in [
-        ('A series', {'action': 'videothek_play', 'id': A, 'series': SERIES, 'season': SEASON}, {'30317', '30318'}),
-        ('A flat playlist', {'action': 'videothek_play', 'id': B}, {'30319'}),
+    assert sort_methods == [(plugin.xbmcplugin.SORT_METHOD_NONE, '%T', '%D')]
+
+    displayed = {}
+    for group, rows, route_context, context_labels in [
+        ('A series', [(A, 'Z Newer episode', '2026-12-17'), (C, 'A Older episode', '2026-12-16')],
+         {'series': SERIES, 'season': SEASON}, {'30317', '30318'}),
+        ('A flat playlist', [(B, B, '2026-12-17')], {}, {'30319'}),
     ]:
         kodi.items.clear()
+        sort_methods.clear()
         plugin.router(urlsplit(groups[group]).query)
-        [(url, item, folder)] = kodi.items
-        assert not folder and item.label == f'2026-12-17 · {expected["id"]}'
-        assert dict(parse_qsl(urlsplit(url).query)) == expected
-        assert context_labels <= {label for label, _ in item.context}
+        [(method, label_mask, label2_mask)] = sort_methods
+        assert (method, label2_mask) == (plugin.xbmcplugin.SORT_METHOD_NONE, '%D')
+        assert len(kodi.items) == len(rows)
+        displayed[group] = []
+        for (url, item, folder), (video_id, title, date) in zip(kodi.items, rows):
+            assert not folder and item.label == f'{date} · {title}'
+            assert item.title == title
+            assert dict(parse_qsl(urlsplit(url).query)) == {
+                'action': 'videothek_play', 'id': video_id, **route_context,
+            }
+            assert context_labels <= {label for label, _ in item.context}
+            if video_id == A:
+                assert item.resume == (42, 300)
+            # Replay only the two Kodi Omega LabelFormatter masks used here.
+            displayed[group].append({'%L': item.label, '%T': item.title}[label_mask])
         assert kodi.ended[-1]['succeeded'] and not kodi.ended[-1]['cacheToDisc']
-        if group == 'A series':
-            assert item.resume == (42, 300)
+    assert displayed == {
+        'A series': ['2026-12-17 · Z Newer episode', '2026-12-16 · A Older episode'],
+        'A flat playlist': [f'2026-12-17 · {B}'],
+    }
     assert not kodi.playback and not builtins
     # Kodi invokes non-playable rows as scripts; only an explicit click starts PlayMedia.
     monkeypatch.setattr(plugin, '_HANDLE', -1)
@@ -180,7 +226,7 @@ def test_recent_menu_group_and_video_routes_reuse_progress_and_context(plugin, k
 
 @pytest.mark.parametrize('recent', [True, False], ids=['recent-uploads', 'explicit-playlist'])
 def test_flat_upload_membership_does_not_offer_archive_successor(
-        plugin, kodi, account_provider, tmp_path, monkeypatch, recent):
+        plugin, kodi, account_provider, tmp_path, monkeypatch, recent, sort_methods):
     account_provider.connect(tmp_path)
     account_provider.settings['sync_watch_progress'] = 'false'
     upload_row = upload(A, season=False)
@@ -207,6 +253,7 @@ def test_flat_upload_membership_does_not_offer_archive_successor(
     else:
         plugin.router(f'action=videothek_playlist_videos&playlist={FLAT}')
         url = kodi.items[0][0]
+        assert sort_methods == [(plugin.xbmcplugin.SORT_METHOD_NONE, '%T', '%D')]
 
     players, prompts, starts = [], [], []
     current = None
@@ -247,6 +294,8 @@ def test_flat_upload_membership_does_not_offer_archive_successor(
     monkeypatch.setattr(plugin.xbmcgui, 'Dialog', lambda: types.SimpleNamespace(
         yesno=lambda _, message: prompts.append(message) or False,
     ))
+    sort_methods.clear()
     plugin.router(urlsplit(url).query)
-    assert len(kodi.playback) == 1 and not starts
+    assert len(kodi.playback) == 1 and not starts and not sort_methods
+    assert kodi.playback[0][1].title == A
     assert prompts == ([] if recent else ['Next episode: Archive stream'])

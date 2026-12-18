@@ -1832,7 +1832,11 @@ def _videothek_directory(params):
     except (SessionError, RuntimeError, ValueError, HTTPException):
         _videothek_notice(30309)
     finally:
-        xbmcplugin.addSortMethod(_HANDLE, xbmcplugin.SORT_METHOD_NONE)
+        if action == "recent_uploads" and "group" in params:
+            # Keep the dated row label instead of Kodi's default VideoInfoTag title.
+            xbmcplugin.addSortMethod(_HANDLE, xbmcplugin.SORT_METHOD_NONE, labelMask="%L")
+        else:
+            xbmcplugin.addSortMethod(_HANDLE, xbmcplugin.SORT_METHOD_NONE)
         xbmcplugin.endOfDirectory(_HANDLE, succeeded=succeeded, cacheToDisc=False)
 
 
