@@ -295,3 +295,11 @@ msgstr "No videos to continue in your watch history."
 msgctxt "#30327"
 msgid "Next episode: {title}"
 msgstr "Next episode: {title}"
+
+msgctxt "#30328"
+msgid "Recently uploaded"
+msgstr "Recently uploaded"
+
+msgctxt "#30329"
+msgid "Recently uploaded (limited selection, dates in UTC)"
+msgstr "Recently uploaded (limited selection, dates in UTC)"

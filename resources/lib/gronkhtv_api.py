@@ -1,5 +1,6 @@
 import json
 import math
+from datetime import datetime, timezone
 from hashlib import sha256
 from time import monotonic
 from urllib.error import HTTPError, URLError
@@ -17,6 +18,8 @@ _MAX_URL_DECODE_ROUNDS = 4
 _MAX_CHAPTER_ROUTE_OFFSET = 31536000
 _CATALOG_PAGE_SIZE = 20
 _CATALOG_REQUEST_BUDGET = 5
+_RECENT_SEARCH_PAGES = 5
+_RECENT_FLAT_PAGES = 20
 _HISTORY_PAGES = 2
 _HISTORY_MAX_PAGE_SIZE = 100
 OFFICIAL_VIEWS_CURSOR = "official-views:"
@@ -425,14 +428,18 @@ def _public_playlist(row):
             and row.get("is_watch_later") is False and type(row.get("is_season_mode")) is bool)
 
 
+def _public_playlists(rows):
+    playlists = {}
+    for row in _rows(rows):
+        if _public_playlist(row) and _text(row.get("title")) and (playlist := _optional_uuid(row.get("id"))):
+            playlists.setdefault(playlist, (row["title"], row["is_season_mode"]))
+    return playlists
+
+
 def catalog_playlists(page):
     page = _positive_int(page, "page")
     response = get_json(f"/playlists?page={page}")
-    playlists = {}
-    for row in _rows(unwrap_data(response)):
-        if _public_playlist(row) and _text(row.get("title")) and (playlist := _optional_uuid(row.get("id"))):
-            playlists.setdefault(playlist, (row["title"], row["is_season_mode"]))
-    return playlists, _next_page(response, page)
+    return _public_playlists(unwrap_data(response)), _next_page(response, page)
 
 
 def catalog_playlist(playlist, *, get=None):
@@ -460,6 +467,103 @@ def catalog_playlist_videos(playlist, page=1):
     response = get_json(_flat_playlist_path(playlist, page))
     return [video for row in _rows(unwrap_data(response))
             if (video := _flat_playlist_video(row, playlist))], _next_page(response, page)
+
+
+def _recent_series_link(row, video):
+    season = _mapping(row.get("meta")).get("season")
+    if not season:
+        return None
+    if _mapping(_mapping(season).get("meta")).get("is_public") is True:
+        return video["series_id"], video["season_id"]
+    return None, None  # Explicit but unverified series evidence is not a flat fallback.
+
+
+def _recent_flat_links(playlists, candidates):
+    series_links, flat_links = {}, {}
+    requests_left = _RECENT_FLAT_PAGES
+    for playlist, (_, seasonal) in playlists.items():
+        if seasonal:
+            continue
+        page = last = 1
+        layout = None
+        while page <= last:
+            if not requests_left:
+                # A partial scan cannot establish that a flat membership is unique.
+                return {}, {}
+            requests_left -= 1
+            rows, last, layout = _ordered_page(get_json(_flat_playlist_path(playlist, page)), page, layout)
+            for entry in _rows(rows):
+                row = _mapping(entry.get("video"))
+                video_id = _optional_uuid(row.get("id"))
+                if video_id not in candidates or _mapping(row.get("meta")).get("type") != "letsplay":
+                    continue
+                if video := _flat_playlist_video(entry, playlist):
+                    flat_links.setdefault(video_id, set()).add((playlist, video["entry"]))
+                    if (link := _recent_series_link(row, video)) is not None:
+                        series_links.setdefault(video_id, set()).add(link)
+            page += 1
+    return series_links, flat_links
+
+
+def catalog_recent_uploads():
+    """Group a bounded upload search by verified public catalogue identities."""
+    payload = dict(_search_payload(), order="uploaded", dir="desc")
+    uploads, series_links = {}, {}
+    for page in range(1, _RECENT_SEARCH_PAGES + 1):
+        response = post_json("/videos/search", dict(payload, page=page))
+        rows = _mapping(response).get("data")
+        meta = _mapping(_mapping(response).get("meta"))
+        if not isinstance(rows, list) or meta.get("current_page") != page or _as_int(meta.get("last_page"), 0) < page:
+            raise ValueError("Invalid upload search page")
+        for row in _rows(rows):
+            video = _catalog_video(row)
+            if not video:
+                continue
+            video_id = video["id"]
+            if (link := _recent_series_link(row, video)) is not None:
+                series_links.setdefault(video_id, set()).add(link)
+            try:
+                uploaded = datetime.fromisoformat(video["created_at"].replace("Z", "+00:00"))
+                if uploaded.tzinfo is None:
+                    continue
+                uploaded = uploaded.astimezone(timezone.utc)
+            except (ValueError, OverflowError):
+                continue
+            if video_id not in uploads or uploaded > uploads[video_id][0]:
+                uploads[video_id] = (uploaded, video)
+        if _next_page(response, page) is None:
+            break
+    if not uploads:
+        return {}
+
+    rows, last, _ = _ordered_page(get_json("/playlists?page=1"), 1, None)
+    playlists = _public_playlists(rows)
+    candidates = uploads.keys() - series_links.keys()
+    flat_links = {}
+    if candidates and last == 1:
+        embedded_series, flat_links = _recent_flat_links(playlists, candidates)
+        series_links.update(embedded_series)
+
+    groups = {}
+    for uploaded, video in sorted(uploads.values(), key=lambda item: (item[0], item[1]["id"]), reverse=True):
+        video_id = video["id"]
+        links = series_links.get(video_id)
+        if links:
+            if len(links) != 1:
+                continue
+            group, season = next(iter(links))
+            if not season or not playlists.get(group, (None, False))[1]:
+                continue
+            context = {"series": group, "season": season}
+        else:
+            entries = flat_links.get(video_id, ())
+            if len(entries) != 1:
+                continue
+            group, entry = next(iter(entries))
+            context = {"playlist": group, "entry": entry}
+        video.update(upload_date=uploaded.date().isoformat(), playback_context=context)
+        groups.setdefault(group, (playlists[group][0], []))[1].append(video)
+    return groups
 
 
 def catalog_seasons(series, *, single=False):

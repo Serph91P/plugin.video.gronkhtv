@@ -344,7 +344,9 @@ def kodi(plugin, monkeypatch):
 
 def test_main_menu_and_videothek_keep_uuid_links_and_more_pages(plugin, kodi, monkeypatch):
     plugin.router('')
-    assert [item.label for _, item, _ in kodi.items] == ['30312', '30313', '30314', '30315', '30316', '30323', '30200']
+    assert [item.label for _, item, _ in kodi.items] == [
+        '30312', '30313', '30314', '30315', '30316', '30323', '30328', '30200',
+    ]
     lets_plays, archive, *_ = [url for url, _, _ in kodi.items]
     kodi.items.clear()
     plugin.router(urlsplit(archive).query)
