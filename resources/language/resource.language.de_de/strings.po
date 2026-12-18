@@ -275,3 +275,23 @@ msgstr "Nach Spielen"
 msgctxt "#30322"
 msgid "Ranking changed — reopen from the first page"
 msgstr "Rangliste geändert – wieder auf der ersten Seite öffnen"
+
+msgctxt "#30323"
+msgid "Continue Watching"
+msgstr "Weitersehen"
+
+msgctxt "#30324"
+msgid "Your GronkhTV watch history is empty."
+msgstr "Dein GronkhTV-Verlauf ist leer."
+
+msgctxt "#30325"
+msgid "Only recent history and verified next episodes are shown."
+msgstr "Es werden nur der jüngste Verlauf und bestätigte nächste Folgen angezeigt."
+
+msgctxt "#30326"
+msgid "No videos to continue in your watch history."
+msgstr "In deinem Verlauf gibt es keine Videos zum Weitersehen."
+
+msgctxt "#30327"
+msgid "Next episode: {title}"
+msgstr "Nächste Folge: {title}"
