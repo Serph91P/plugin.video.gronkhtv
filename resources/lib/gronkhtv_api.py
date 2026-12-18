@@ -486,6 +486,7 @@ def _recent_flat_links(playlists, candidates):
             continue
         page = last = 1
         layout = None
+        seen_entries = set()
         while page <= last:
             if not requests_left:
                 # A partial scan cannot establish that a flat membership is unique.
@@ -493,6 +494,10 @@ def _recent_flat_links(playlists, candidates):
             requests_left -= 1
             rows, last, layout = _ordered_page(get_json(_flat_playlist_path(playlist, page)), page, layout)
             for entry in _rows(rows):
+                if entry_id := _optional_uuid(entry.get("id")):
+                    if entry_id in seen_entries:
+                        return {}, {}  # Repeated entries can hide unseen memberships.
+                    seen_entries.add(entry_id)
                 row = _mapping(entry.get("video"))
                 video_id = _optional_uuid(row.get("id"))
                 if video_id not in candidates or _mapping(row.get("meta")).get("type") != "letsplay":

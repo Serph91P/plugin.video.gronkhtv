@@ -1946,6 +1946,8 @@ def _list_videothek_videos(params, *, recent_rows=None):
         for label, action, target in playlist_jumps(jump_context):
             context.append((_addon.getLocalizedString(label), f"Container.Update({get_url(action=action, **target)})"))
         item.addContextMenuItems(context)
+        if recent_rows is not None and "playlist" in playback_context:
+            playback_context = {}  # Flat membership is for navigation, not continuation.
         if episode is None:
             route = get_url(action="videothek_play", id=video_id, **playback_context)
         else:

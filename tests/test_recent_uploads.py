@@ -1,3 +1,4 @@
+import types
 from urllib.parse import parse_qsl, urlsplit
 from uuid import UUID
 
@@ -5,6 +6,7 @@ import pytest
 
 from test_playlist_continuation import ordered_page
 from test_videothek import A, B, SERIES, SEASON, SERIES_B, SEASON_B, api, kodi, playlist, plugin, video  # noqa: F401
+from test_videothek import provider as account_provider  # noqa: F401
 
 
 FLAT, OTHER, PRIVATE, ENTRY, C, D, E, F = (str(UUID(int=n)) for n in range(1, 9))
@@ -98,10 +100,28 @@ def test_recent_flat_fallback_requires_unique_public_entry_and_prefers_series(mo
 def test_recent_no_flat_guess_after_exhausting_membership_budget(monkeypatch):
     missing = upload(B, season=False)
     calls = provider(monkeypatch, {1: [upload(A), missing]}, [playlist(SERIES, seasonal=True), playlist(FLAT)],
-                     extra={flat_path(FLAT, n): ordered_page([member(missing)], n, 100, 1)
+                     extra={flat_path(FLAT, n): ordered_page([
+                         dict(member(missing, entry_id=str(UUID(int=n))), position=n),
+                     ], n, 100, 1)
                             for n in range(1, 26)})
     assert set(api.catalog_recent_uploads()) == {SERIES}
     assert len([p for p in calls if isinstance(p, str) and '/videos?' in p]) == 20
+
+
+@pytest.mark.parametrize(('second_page', 'expected'), [
+    ('unique', {SERIES, FLAT}), ('ambiguous', {SERIES}), ('repeated', {SERIES}),
+])
+def test_recent_requires_distinct_entries_on_every_flat_page(monkeypatch, second_page, expected):
+    candidate = upload(B, season=False)
+    unrelated = member(video(C), OTHER, C)
+    second = {'unique': dict(member(video(D), OTHER, D), position=2),
+              'ambiguous': dict(member(candidate, OTHER, B), position=2),
+              'repeated': unrelated}[second_page]
+    provider(monkeypatch, {1: [upload(A), candidate]}, [playlist(SERIES, seasonal=True), playlist(FLAT), playlist(OTHER)],
+             extra={flat_path(FLAT): ordered_page([member(candidate)], 1, 1),
+                    flat_path(OTHER): ordered_page([unrelated], 1, 2, 1),
+                    flat_path(OTHER, 2): ordered_page([second], 2, 2, 1)})
+    assert set(api.catalog_recent_uploads()) == expected
 
 
 @pytest.mark.parametrize('outcome', ['empty', 'failure', 'invalid'])
@@ -140,7 +160,7 @@ def test_recent_menu_group_and_video_routes_reuse_progress_and_context(plugin, k
     assert set(groups) == {'A series', 'A flat playlist'} and categories[-1] == '30329'
     for group, expected, context_labels in [
         ('A series', {'action': 'videothek_play', 'id': A, 'series': SERIES, 'season': SEASON}, {'30317', '30318'}),
-        ('A flat playlist', {'action': 'videothek_play', 'id': B, 'playlist': FLAT, 'entry': ENTRY}, {'30319'}),
+        ('A flat playlist', {'action': 'videothek_play', 'id': B}, {'30319'}),
     ]:
         kodi.items.clear()
         plugin.router(urlsplit(groups[group]).query)
@@ -156,3 +176,77 @@ def test_recent_menu_group_and_video_routes_reuse_progress_and_context(plugin, k
     monkeypatch.setattr(plugin, '_HANDLE', -1)
     plugin.router(urlsplit(url).query)
     assert builtins == [f'PlayMedia({url},noresume)']
+
+
+@pytest.mark.parametrize('recent', [True, False], ids=['recent-uploads', 'explicit-playlist'])
+def test_flat_upload_membership_does_not_offer_archive_successor(
+        plugin, kodi, account_provider, tmp_path, monkeypatch, recent):
+    account_provider.connect(tmp_path)
+    account_provider.settings['sync_watch_progress'] = 'false'
+    upload_row = upload(A, season=False)
+    account_provider.rows[A] = upload_row
+    stream = video(B, kind='stream')
+    stream.update(title='Archive stream')
+    stream['meta']['episode'] = '1135'
+    provider(monkeypatch, {1: [upload_row]}, [playlist(FLAT)], extra={
+        f'/playlists/{FLAT}': {'data': playlist(FLAT)},
+        flat_path(FLAT): ordered_page([member(upload_row), dict(member(stream, entry_id=D), position=2)], 1, 2),
+    })
+    if recent:
+        plugin.router('')
+        [menu] = [url for url, item, folder in kodi.items if item.label == '30328' and folder]
+        kodi.items.clear()
+        plugin.router(urlsplit(menu).query)
+        [(folder_url, _, is_folder)] = kodi.items
+        assert is_folder
+        kodi.items.clear()
+        plugin.router(urlsplit(folder_url).query)
+        [(url, item, is_folder)] = kodi.items
+        assert not is_folder
+        assert ('30319', f'Container.Update({plugin._URL}?action=videothek_playlist_videos&playlist={FLAT})') in item.context
+    else:
+        plugin.router(f'action=videothek_playlist_videos&playlist={FLAT}')
+        url = kodi.items[0][0]
+
+    players, prompts, starts = [], [], []
+    current = None
+
+    class Player:
+        def __init__(self):
+            players.append(self)
+
+        def getPlayingItem(self):
+            return current
+
+        def isPlaying(self):
+            return current is not None
+
+        isPlayingVideo = isPlaying
+
+    resolve = plugin.xbmcplugin.setResolvedUrl
+
+    def resolve_and_finish(handle, success, listitem):
+        nonlocal current
+        resolve(handle, success, listitem)
+        assert success and listitem.path == f'{api.API_BASE}/videos/{A}/playlist'
+        current = listitem
+        for player in players:
+            player.onPlayBackStarted()
+            player.onAVStarted()
+        current = None
+        for player in players:
+            player.onPlayBackEnded()
+
+    monkeypatch.setattr(plugin.xbmcplugin, 'setResolvedUrl', resolve_and_finish)
+    monkeypatch.setattr(plugin.xbmc, 'Player', Player)
+    monkeypatch.setattr(plugin.xbmc, 'Monitor', lambda: types.SimpleNamespace(
+        waitForAbort=lambda _: False, abortRequested=lambda: False,
+    ))
+    monkeypatch.setattr(plugin.xbmc, 'executebuiltin', starts.append)
+    monkeypatch.setattr(plugin._addon, 'getLocalizedString', lambda key: 'Next episode: {title}' if key == 30320 else str(key))
+    monkeypatch.setattr(plugin.xbmcgui, 'Dialog', lambda: types.SimpleNamespace(
+        yesno=lambda _, message: prompts.append(message) or False,
+    ))
+    plugin.router(urlsplit(url).query)
+    assert len(kodi.playback) == 1 and not starts
+    assert prompts == ([] if recent else ['Next episode: Archive stream'])
